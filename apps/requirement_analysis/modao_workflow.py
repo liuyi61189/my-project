@@ -75,6 +75,11 @@ P6_REQUIREMENT_MAX_CHARS = 6000   # P6 单模块需求原文上限（替代全�
 CLARIFY_SOURCE_MAX_CHARS = 60000  # 阶段2 审查用原文/摘要上限（实测原文 54 万、摘要 57 万字符）
 SPLIT_SUMMARY_MAX_CHARS = 60000   # P1 模块拆分注入的摘要上限（多画布合并视图实测 28~57 万字符）
 PROMPT_WARN_CHARS = 60000         # 单次 prompt 字符数告警阈值（中文约 4 万 token）
+# analyzer（deepseek-chat）与 writer（deepseek-flash）的输出上限均为 16384。
+# 此处统一为单一常量：此前多处硬编码 8000/6000，实测 P2 单模块输出 17,112~17,789 字符、
+# P4 冒烟输出 13,673 字符，都会撞 8000 被截断——而这两处截断是**静默**的（YAML 断在中途，
+# 解析后条数变少，不会抛错），表现为"测试点/冒烟用例莫名偏少"。
+LLM_DEFAULT_MAX_TOKENS = 16384
 
 # 代码指纹缓存：进程内只算一次（本文件内容 md5 前 8 位）
 _CODE_REV_CACHE = None
@@ -1409,7 +1414,7 @@ class ModaoWorkflow:
         return analyzer, writer, embedder
 
     # ---------- LLM / 向量 基础 ----------
-    def _llm(self, config, prompt: str, max_tokens: int = 8000, timeout: int = 600, temperature: float = None, return_meta: bool = False, label: str = ''):
+    def _llm(self, config, prompt: str, max_tokens: int = None, timeout: int = 600, temperature: float = None, return_meta: bool = False, label: str = ''):
         """调用 LLM。带超时保护：单条调用超过 timeout 秒即抛 asyncio.TimeoutError，
         由上层（run_design_phase1 模块级 try/except）捕获并降级，避免窗口永久卡死。
 
@@ -1423,6 +1428,15 @@ class ModaoWorkflow:
         import time as _time
         if not config:
             raise Exception('缺少可用的 AI 模型配置（analyzer/writer）')
+        # 输出上限解析（2026-12-02）：未显式指定时读模型配置的 max_tokens，
+        # 但设下限 = LLM_DEFAULT_MAX_TOKENS。原因：
+        #  ① 此前代码硬编码 8000/16000，完全忽略 AIModelConfig.max_tokens，
+        #    在配置面板里改这个字段其实不生效；
+        #  ② 也不能无条件信任配置——把上限调小会触发**静默截断**
+        #    （YAML 断在中途、解析条数变少却不抛错，表现为"测试点莫名偏少"）。
+        if max_tokens is None:
+            _cfg_mt = int(getattr(config, 'max_tokens', 0) or 0)
+            max_tokens = _cfg_mt if _cfg_mt > LLM_DEFAULT_MAX_TOKENS else LLM_DEFAULT_MAX_TOKENS
         t0 = _time.time()
         model_label = f'{config.model_type}/{config.model_name}'
         role_label = getattr(config, 'role', '?')
@@ -1477,6 +1491,20 @@ class ModaoWorkflow:
         print(f'[LLM] ✓ {model_label} 返回 {len(content)}字符 耗时 {elapsed:.1f}s tokens(in={p_tokens},out={c_tokens},total={t_tokens}) finish_reason={finish_reason}{cache_label}', flush=True)
         if getattr(self, 'prototype', None):
             _wf_tlog(self.prototype.id, f'[LLM_METRICS] {model_label} role={role_label} in_tok={p_tokens} out_tok={c_tokens} total_tok={t_tokens} p_len={len(prompt)} r_len={len(content)} elapsed={elapsed:.2f}s finish_reason={finish_reason}{cache_label}')
+        # 输出预算告警（2026-12-02）：截断在多数调用点是**静默**的——YAML/JSON 断在中途，
+        # 解析后条数变少但不抛异常，表现为"测试点/冒烟用例莫名偏少"，只能事后翻 timing.log 才发现。
+        # 这里统一在 _llm 层预警，覆盖所有调用点，不依赖调用方是否检查 finish_reason。
+        if max_tokens and c_tokens >= int(max_tokens * 0.9):
+            tag = f' {label}' if label else ''
+            state = '已截断' if finish_reason == 'length' else '接近上限'
+            logger.warning('[LLM] 输出%s %d/%d token（finish_reason=%s）%s',
+                           state, c_tokens, max_tokens, finish_reason, tag)
+            try:
+                self._log(f'  ⚠️ 模型输出{state}：{c_tokens}/{max_tokens} token'
+                          f'（finish_reason={finish_reason}）{tag}；'
+                          f'反复出现说明该调用需要提高 max_tokens 或拆分输入')
+            except Exception:
+                pass
         if return_meta:
             return {'content': content, 'finish_reason': finish_reason}
         return content
@@ -3184,7 +3212,7 @@ class ModaoWorkflow:
             # 否则 p15/p17 两个「连胜状态」的原文会一起进 LLM，摘要里就出现两个一样的模块。
             text = self._source_text_for_pages({(p.page_name, p.page_no)})
             prompt = render_prompt(P0_REQUIREMENT_STRUCT, requirement_text=text) + self._kb_suffix()
-            out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0,
+            out = self._llm(self.analyzer_config, prompt, temperature=0,
                             label=f'P0 结构化[{p.page_name}]')
             parsed = _parse_yaml(_extract_block(out, 'yaml'))
             if isinstance(parsed, dict):
@@ -3199,7 +3227,7 @@ class ModaoWorkflow:
                         + '、'.join(missing_sections)
                         + '。请重新输出完整 YAML，这三个字段必须出现（确实没有时写空列表 []），并严格按模板结构输出。'
                     )
-                    out = self._llm(self.analyzer_config, retry_prompt, max_tokens=8000, temperature=0)
+                    out = self._llm(self.analyzer_config, retry_prompt, temperature=0)
                     parsed = _parse_yaml(_extract_block(out, 'yaml'))
             if isinstance(parsed, dict):
                 # 逐画布独立：restore 只恢复「当前画布」的权威视觉/决策结构，
@@ -3443,7 +3471,7 @@ class ModaoWorkflow:
             '—— 原文"每次进入默认展示当前月份"中的【每次】已定义重置语义：无论切 Tab、返回还是刷新，重新进入一律重置为当前月，'
             '"保持上次选择"与"重置"不构成两种产品口径，禁止输出。'
         )
-        out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
+        out = self._llm(self.analyzer_config, prompt, temperature=0)
         # 先剥除 markdown code block 包裹（temperature=0 下模型更倾向用 ```json 包裹）
         stripped = _extract_block(out, 'json')
         if not stripped:
@@ -3715,7 +3743,7 @@ class ModaoWorkflow:
             scope_text, scope_label = source, '本画布原文（尚无结构化摘要）'
             scope_note = '当前没有独立的结构化摘要，请直接基于原始内容审查。'
         prompt = self._clarify_prompt(page, scope_text, source, scope_label, scope_note, converged_note)
-        out = self._llm(self.analyzer_config, prompt, max_tokens=8000, temperature=0)
+        out = self._llm(self.analyzer_config, prompt, temperature=0)
         stripped = _extract_block(out, 'json')
         if not stripped:
             stripped = _extract_block(out, None)
@@ -4620,8 +4648,7 @@ class ModaoWorkflow:
                                         + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features),
                                                           max_chars=kb_budget))
                         last_p2_prompt = batch_prompt
-                        tp_out = self._llm(self.analyzer_config, batch_prompt, max_tokens=8000,
-                                           temperature=0, label=f'模块[{mod_name}] P2 第{bi}批')
+                        tp_out = self._llm(self.analyzer_config, batch_prompt, temperature=0, label=f'模块[{mod_name}] P2 第{bi}批')
                         tp_yaml = _parse_yaml(_extract_block(tp_out, 'yaml')) or {}
                         batch_tps = tp_yaml.get('test_points', []) if isinstance(tp_yaml, dict) else []
                         batch_tps = [t for t in batch_tps if isinstance(t, dict)]
@@ -4634,8 +4661,7 @@ class ModaoWorkflow:
                     # （finish_reason=length），YAML 被截断后解析成 0 条 → 白烧 9005 输入 +
                     # 6000 输出，还要再重试一次。6000 对"9 条需求 + 13 个功能点"已经不够。
                     last_p2_prompt = tp_prompt
-                    tp_out = self._llm(self.analyzer_config, tp_prompt, max_tokens=8000,
-                                       temperature=0, label=f'模块[{mod_name}] P2')
+                    tp_out = self._llm(self.analyzer_config, tp_prompt, temperature=0, label=f'模块[{mod_name}] P2')
                     tp_yaml = _parse_yaml(_extract_block(tp_out, 'yaml')) or {}
                     draft_tps = tp_yaml.get('test_points', []) if isinstance(tp_yaml, dict) else []
                     self._log(f'  模块[{mod_name}] 基础测试点生成：{len(draft_tps)} 条')
@@ -4687,7 +4713,7 @@ class ModaoWorkflow:
                             f'登录态/权益=permission，文案/布局/动画=UI。不要全部写 branch_flow。'
                         ) + page_text_hint
                     try:
-                        tp_out2 = self._llm(self.analyzer_config, retry_prompt, max_tokens=8000, temperature=0)
+                        tp_out2 = self._llm(self.analyzer_config, retry_prompt, temperature=0)
                         tp_yaml2 = _parse_yaml(_extract_block(tp_out2, 'yaml')) or {}
                         draft_tps = tp_yaml2.get('test_points', []) if isinstance(tp_yaml2, dict) else []
                         draft_tps = [t for t in draft_tps if isinstance(t, dict)]
@@ -4705,7 +4731,7 @@ class ModaoWorkflow:
                 risk_prompt = render_prompt(P5_RISK_IDENTIFY,
                                             test_points_json=json.dumps(draft_tps, ensure_ascii=False))
                 # 6000 → 8000（2026-11-30）：与 P2 同因，实测 24 次 P5 里有 1 次撞 6000 截断
-                risk_out = self._llm(self.analyzer_config, risk_prompt, max_tokens=8000, temperature=0)
+                risk_out = self._llm(self.analyzer_config, risk_prompt, temperature=0)
                 risk_json = _parse_json(_extract_block(risk_out, 'json')) or {}
                 all_risks.append({'module': mod_name, 'data': risk_json})
                 risk_ext = []
@@ -5552,7 +5578,7 @@ class ModaoWorkflow:
                                      generated_testcases_json=json.dumps(all_cases, ensure_ascii=False))
         # 6000 → 8000（2026-11-30）：实测 P4 冒烟提取 in=80867/out=6000 撞顶截断
         # （prompt 139500 字符，把全量用例一次性塞入）。提上限只是缓解，根因是全量未分批。
-        smoke_out = self._llm(self.analyzer_config, smoke_prompt, max_tokens=8000, temperature=0)
+        smoke_out = self._llm(self.analyzer_config, smoke_prompt, temperature=0)
         smoke_json = _parse_yaml(_extract_block(smoke_out, 'yaml')) or {}
         # 兼容模型直接返回数组的情况，统一包装为 {smoke_overview, smoke_testcases, execution_suggestion}
         if isinstance(smoke_json, list):
