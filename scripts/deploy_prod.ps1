@@ -64,6 +64,26 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 统一包裹 native docker 调用。
+# Windows PowerShell 5.1 会把子进程 stderr 变成 ErrorRecord，而本脚本是
+# $ErrorActionPreference='Stop'，于是下面这些「进度/状态」输出会被当成终止错误：
+#   · docker buildx  -> "#0 building with ... using docker driver"
+#   · docker compose -> " Container testhub-mysql  Running"
+# 实测后果：镜像其实构建成功了，脚本却在替换容器之前退出（2026-12-03 连续踩两次）。
+# 注意 `2>&1 | Out-Host` 在本环境**不足以**抑制（重定向不改变它是错误记录），
+# 必须临时降级 EAP。用 $args 收集参数，是为了让 `-d` 这类开关也能原样透传，
+# 不会因为被当成命名参数而报「找不到与参数名称 d 匹配的参数」。
+function Invoke-Docker {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & docker @args
+    }
+    finally {
+        $ErrorActionPreference = $prev
+    }
+}
 $buildRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $buildRoot
 
@@ -270,7 +290,7 @@ if ($needBackend) {
     if (($services -contains 'redis') -and -not ($runningServices -contains 'redis')) {
         Write-Step 'Redis 容器未运行，按编排创建（墨刀任务锁依赖；缺失会降级为进程内锁）'
         $ErrorActionPreference = 'Continue'
-        docker compose -f $composeFile -p $ComposeProject up -d redis
+        Invoke-Docker compose -f $composeFile -p $ComposeProject up -d redis
         $redisExit = $LASTEXITCODE
         $ErrorActionPreference = $eap
         if ($redisExit -ne 0) {
@@ -301,35 +321,47 @@ if ($HotPatch) {
     & tar -cf $tar --exclude '__pycache__' --exclude '*.pyc' @paths
     if ($LASTEXITCODE -ne 0) { throw "打包失败：tar -cf $tar $($paths -join ' ')" }
 
-    docker cp $tar "${BackendContainer}:/tmp/$tar"
+    Invoke-Docker cp $tar "${BackendContainer}:/tmp/$tar"
     if ($LASTEXITCODE -ne 0) { throw "docker cp 到 $BackendContainer 失败（容器是否在运行？）" }
-    docker exec $BackendContainer sh -c "tar -xf /tmp/$tar -C /app && find /app -name __pycache__ -type d -exec rm -rf {} + && rm -f /tmp/$tar"
+    Invoke-Docker exec $BackendContainer sh -c "tar -xf /tmp/$tar -C /app && find /app -name __pycache__ -type d -exec rm -rf {} + && rm -f /tmp/$tar"
     if ($LASTEXITCODE -ne 0) { throw '容器内解包失败' }
     Remove-Item $tar -Force -ErrorAction SilentlyContinue
 
-    docker restart $BackendContainer
+    Invoke-Docker restart $BackendContainer
     if ($LASTEXITCODE -ne 0) { throw "重启 $BackendContainer 失败" }
 }
 else {
     Write-Step "后端镜像重建（FROM testhub-backend-base + COPY . . -> $backendImage）"
-    docker build -f (Join-Path $buildRoot 'Dockerfile.backend') -t $backendImage $buildRoot
+    # ⚠️ docker buildx 会把 "#0 building with ... using docker driver" 等进度信息写到 stderr，
+    # 而本脚本开头是 $ErrorActionPreference='Stop'，Windows PowerShell 会把 native stderr
+    # 当成终止错误 → 镜像其实构建成功了，脚本却在 compose 替换之前就退出
+    # （2026-12-03 实测：testhub-backend 镜像 CreatedSince 已更新为 9 秒前，容器仍未替换）。
+    # 这里临时降级 EAP，构建是否成功只认 $LASTEXITCODE。
+    $__eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        Invoke-Docker build -f (Join-Path $buildRoot 'Dockerfile.backend') -t $backendImage $buildRoot
+    }
+    finally {
+        $ErrorActionPreference = $__eap
+    }
     if ($LASTEXITCODE -ne 0) { throw '后端镜像构建失败' }
 
     Write-Step '后端容器替换（compose 只看镜像 tag，不重新 build）'
-    docker compose -f $composeFile -p $ComposeProject up -d --no-build $BackendService
+    Invoke-Docker compose -f $composeFile -p $ComposeProject up -d --no-build $BackendService
     if ($LASTEXITCODE -ne 0) { throw '后端容器替换失败' }
 }
 
 Write-Step '后端健康检查（/api/ 返回 404 即代表 Django 已起来）'
 if (-not (Wait-Http -url 'http://localhost:8000/api/' -expected @(404, 200) -timeoutSec $HealthTimeoutSec -label 'backend')) {
-    docker logs --tail 40 $BackendContainer
+    Invoke-Docker logs --tail 40 $BackendContainer
     throw '后端健康检查失败，请查看上面的容器日志'
 }
 
 if (-not $SkipSchemaCheck) {
     Write-Step '接口 schema 检查（某个 ViewSet filterset 写错会让这里 500）'
     if (-not (Wait-Http -url 'http://localhost:8000/api/schema/' -expected @(200, 404) -timeoutSec $HealthTimeoutSec -label 'schema')) {
-        docker logs --tail 40 $BackendContainer
+        Invoke-Docker logs --tail 40 $BackendContainer
         throw '/api/schema/ 未返回 200，通常是某个 ViewSet 的 filterset_fields/filterset_class 指向了不存在的字段（可用 -SkipSchemaCheck 跳过）'
     }
 }
@@ -352,7 +384,7 @@ if (-not $needFrontend) {
         }
         else {
             Write-Warn "经 8080 访问后端返回 $code，重启 $FrontendContainer 以刷新 upstream 解析"
-            docker restart $FrontendContainer | Out-Null
+            Invoke-Docker restart $FrontendContainer
             if ((Wait-Http -url 'http://localhost:8080/' -expected @(200) -timeoutSec 60 -label 'frontend') -and
                 (Wait-Http -url $proxyUrl -expected $proxyOk -timeoutSec 60 -label 'frontend->backend')) {
                 Write-Host '    反代已恢复' -ForegroundColor Green
@@ -371,25 +403,29 @@ if ($needFrontend) {
     # 且 .dockerignore 已排除 frontend/dist —— 宿主机无需 Node，也不需要预先 build。
     Write-Step "前端镜像构建（builder 阶段内部 npm ci + npm run build -> $frontendImage）"
     Push-Location $buildRoot
+    # 同上：buildx 进度写 stderr，EAP=Stop 会误判为终止错误而中断部署
+    $__eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        docker build -f (Join-Path $buildRoot 'Dockerfile.frontend') -t $frontendImage $buildRoot
-        if ($LASTEXITCODE -ne 0) { throw '前端镜像构建失败' }
+        Invoke-Docker build -f (Join-Path $buildRoot 'Dockerfile.frontend') -t $frontendImage $buildRoot
     }
     finally {
+        $ErrorActionPreference = $__eap
         Pop-Location
     }
+    if ($LASTEXITCODE -ne 0) { throw '前端镜像构建失败' }
 
     Write-Step '前端容器替换'
-    docker compose -f $composeFile -p $ComposeProject up -d --no-build $FrontendService
+    Invoke-Docker compose -f $composeFile -p $ComposeProject up -d --no-build $FrontendService
     if ($LASTEXITCODE -ne 0) { throw '前端容器替换失败' }
 
     Write-Step '前端健康检查'
     if (-not (Wait-Http -url 'http://localhost:8080/' -expected @(200) -timeoutSec $HealthTimeoutSec -label 'frontend')) {
-        docker logs --tail 20 $FrontendContainer
+        Invoke-Docker logs --tail 20 $FrontendContainer
         throw '前端健康检查失败'
     }
 }
 
 Write-Step '部署完成'
-docker ps --format '{{.Names}} | {{.Status}}' | Select-String -Pattern "$BackendContainer|$FrontendContainer"
+Invoke-Docker ps --format '{{.Names}} | {{.Status}}' 2>&1 | Select-String -Pattern "$BackendContainer|$FrontendContainer"
 exit 0
