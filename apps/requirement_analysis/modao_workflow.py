@@ -26,6 +26,8 @@ import functools
 
 import numpy as np
 
+from django.utils import timezone
+
 from apps.requirement_analysis.modao_prompts import (
     render_prompt, get_prompt,
     P0_REQUIREMENT_STRUCT, P1_MODULE_SPLIT, P2_TESTPOINT_GEN, P3_CASE_GEN,
