@@ -29,15 +29,13 @@ from .modao_views import (
     modao_update_pages,
     modao_generate_cases, modao_approve_case_generation, modao_approve_pages,
     modao_adoption_diff, modao_backfill_kb, modao_defect_report,
-    modao_confirm, modao_smoke, modao_smoke_direct, modao_detail, modao_excel,     modao_edit,
+    modao_confirm, modao_smoke, modao_detail, modao_excel,     modao_edit,
     modao_page_edit, modao_ask, modao_adopt,
     modao_adopt_single,
     modao_log_viewer, modao_log_raw,
     modao_export_xmind, modao_import_xmind, modao_export_smoke_zentao,
     modao_page_reset,
     modao_folders, modao_select_by_folder,
-    modao_compare_pages, modao_apply_page_replacements,
-    modao_delete_pages,
 )
 
 # 创建DRF路由器
@@ -75,11 +73,6 @@ urlpatterns = [
     path('api/modao/create/', modao_create, name='modao-create'),
     path('api/modao/list/', modao_list, name='modao-list'),
     path('api/modao/<int:pk>/extract/', modao_extract, name='modao-extract'),
-    # 画布局部比对 / 替换：先比对（纯读、零模型调用）→ 差异弹窗人工确认 → 才按 id 替换
-    path('api/modao/<int:pk>/compare-pages/', modao_compare_pages, name='modao-compare-pages'),
-    path('api/modao/<int:pk>/apply-page-replacements/', modao_apply_page_replacements,
-         name='modao-apply-page-replacements'),
-    path('api/modao/<int:pk>/delete-pages/', modao_delete_pages, name='modao-delete-pages'),
     path('api/modao/<int:pk>/reset/', modao_reset, name='modao-reset'),
     path('api/modao/<int:pk>/terminate/', modao_terminate, name='modao-terminate'),
     # 轻量运行状态探测（前端提交前先问一次，避免依赖轮询的滞后状态重复提交）
@@ -100,7 +93,6 @@ urlpatterns = [
     path('api/modao/<int:pk>/backfill-kb/', modao_backfill_kb, name='modao-backfill-kb'),
     path('api/modao/<int:pk>/confirm/', modao_confirm, name='modao-confirm'),
     path('api/modao/<int:pk>/smoke/', modao_smoke, name='modao-smoke'),
-    path('api/modao/<int:pk>/smoke-direct/', modao_smoke_direct, name='modao-smoke-direct'),
     path('api/modao/<int:pk>/edit/', modao_edit, name='modao-edit'),
     # 画布级产物人工编辑（A2-c：单个画布独立分支）
     path('api/modao/<int:pk>/pages/<int:page_id>/edit/', modao_page_edit, name='modao-page-edit'),

@@ -9,21 +9,6 @@
         <span v-if="proto" class="proto-title">{{ proto.title || ('原型 #' + protoId) }}</span>
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
-        <el-button size="small" type="info" plain @click="startCompare"
-          :loading="compareBusy" :disabled="compareBusy || smokeWaiting || !smokeScope.selectedCount"
-          :title="compareHint">
-          {{ compareBusy ? '⏳ 比对中…' : ('🔄 比对替换选中画布' + smokeScope.label) }}
-        </el-button>
-        <el-button size="small" type="warning" @click="runTaskSmokeDirect"
-          :loading="busy" :disabled="smokeWaiting" :title="smokeScopeHint">
-          {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
-        </el-button>
-        <el-button size="small" type="danger" plain @click="deleteSelectedPages"
-          :loading="deletingPages"
-          :disabled="deletingPages || compareBusy || smokeWaiting || !smokeScope.selectedCount"
-          :title="`删除勾选的 ${smokeScope.selectedCount} 张画布（不可逆；文件夹筛选只影响查看，不影响删除范围）`">
-          🗑 删除选中画布{{ smokeScope.label }}
-        </el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
     </div>
@@ -120,11 +105,7 @@
                   <el-tag v-if="runningMap[p.id] !== undefined" type="warning" size="small" effect="dark">
                     ⏳ 生成中 {{ fmtElapsed(runningMap[p.id]) }}
                   </el-tag>
-                  <el-tooltip v-if="p.stage_status === 'needs_rerun'"
-                    :content="rerunInfo(p).reason" placement="top">
-                    <el-tag type="warning" size="small">需重跑</el-tag>
-                  </el-tooltip>
-                  <el-tag v-else :type="stageMeta(p.current_stage, p.stage_status).type" size="small">
+                  <el-tag :type="stageMeta(p.current_stage, p.stage_status).type" size="small">
                     {{ stageMeta(p.current_stage, p.stage_status).label }}
                   </el-tag>
                 </div>
@@ -133,14 +114,9 @@
                 <div class="card-meta">
                   <span>识别摘要：{{ p.recognition_note || '无' }}</span>
                 </div>
-                 <div v-if="p.stage_status === 'needs_rerun'" class="card-rerun">
-                   ⚠ {{ rerunInfo(p).reason }}
-                 </div>
-                 <div v-if="p.error_message && p.stage_status === 'failed'" class="card-error">⚠ {{ p.error_message }}</div>
+                <div v-if="p.error_message && p.stage_status === 'failed'" class="card-error">⚠ {{ p.error_message }}</div>
                 <div class="card-actions">
                   <el-button type="primary" size="small" @click="openCanvas(p)">进入当前阶段</el-button>
-                  <el-button v-if="p.stage_status === 'needs_rerun'" type="warning" size="small"
-                    @click="rerunCanvas(p)">↻ 重跑</el-button>
                   <el-button size="small" @click="openCanvas(p)">查看产物</el-button>
                 </div>
               </el-card>
@@ -158,16 +134,7 @@
               :value="p.id" />
           </el-select>
           <span class="cases-count">共 {{ filteredCases.length }} 条正式用例 / {{ filteredSmoke.length }} 条冒烟</span>
-          <el-button type="warning" size="small" :loading="busy" :disabled="smokeWaiting"
-            style="margin-left: auto" :title="smokeScopeHint" @click="runTaskSmokeDirect">
-            {{ smokeWaiting ? '⏳ 冒烟生成中…' : ('🚀 生成冒烟测试' + smokeScope.label) }}
-          </el-button>
         </div>
-
-        <el-alert v-if="smokeWaiting" type="info" :closable="false" show-icon
-          title="冒烟测试生成中（预计 2-5 分钟），完成后会自动提示并替换下方清单"
-          description="正在逐个画布生成候选用例并做全局统筹（整个需求链接上限 60 条）。下方若已有内容，那是上一次的结果，请以「生成于」时间为准。期间可离开此页，回来仍会自动跟踪进度。"
-          style="margin-bottom: 12px" />
 
         <el-empty v-if="!filteredCases.length && !filteredSmoke.length" description="尚无任何用例产物" />
         <div v-else class="cases-wrap">
@@ -191,65 +158,17 @@
           </el-collapse>
 
           <div v-if="filteredSmoke.length" class="smoke-block">
-            <div class="smoke-head">
-              <h4>冒烟测试用例<span v-if="smokeMeta.has" class="smoke-meta">（共 {{ filteredSmoke.length }} 条<template v-if="smokeMeta.suggested"> / AI 建议 {{ smokeMeta.suggested }} 条</template>）</span>
-                <span v-if="smokeMeta.generatedAt" class="smoke-time">生成于 {{ smokeMeta.generatedAt }}</span>
-                <span v-if="smokeMeta.editedAt" class="smoke-time">最后编辑 {{ smokeMeta.editedAt }}</span>
-                <el-tag v-if="smokeMeta.coverage" size="small" effect="plain" class="coverage-tag"
-                  :type="smokeMeta.coverage.missing.length ? 'warning' : 'success'">
-                  本次变更点覆盖 {{ smokeMeta.coverage.covered }}<template v-if="smokeMeta.coverage.total">/{{ smokeMeta.coverage.total }}</template>
-                </el-tag>
-                <el-tag v-if="smokeMeta.coverage && smokeMeta.coverage.kept" size="small" type="info"
-                  effect="plain" class="coverage-tag">
-                  清单内保留 {{ smokeMeta.coverage.kept }} 个需求点
-                </el-tag>
-              </h4>
-              <div class="smoke-head-actions">
-                <el-button size="small" type="primary" plain :loading="exportingSmoke" @click="exportSmokeZentao">
-                  📥 导出到禅道 (CSV·UTF-8)
-                </el-button>
-              </div>
-            </div>
-            <el-alert v-if="smokeMeta.coverage && smokeMeta.coverage.missing.length" type="warning"
-              :closable="false" show-icon class="coverage-alert"
-              :title="`${smokeMeta.coverage.missing.length} 个需求点未被冒烟覆盖，建议补充普通用例或人工确认`">
-              <div v-for="m in smokeMeta.coverage.missing.slice(0, 6)" :key="m.point_id" class="miss-item">
-                {{ m.point_id }}：{{ m.point_text }}
-              </div>
-              <div v-if="smokeMeta.coverage.missing.length > 6" class="miss-item">
-                …… 另有 {{ smokeMeta.coverage.missing.length - 6 }} 个
-              </div>
-            </el-alert>
-            <el-alert v-if="smokeMeta.truncated" type="warning" :closable="false" show-icon
-              title="候选超出 60 条上限，已按画布均衡截断（每个画布均保留代表用例），部分需求点的验证未进入清单"
-              style="margin-bottom: 8px" />
+            <h4>冒烟用例</h4>
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
+              <el-table-column prop="module" label="模块" width="160" />
               <el-table-column label="用例标题" min-width="240">
-                <template #default="{ row }">
-                  <span>{{ row.title || '未命名用例' }}</span>
-                  <el-tag v-if="row.verifyPoint" size="small" type="info" effect="plain" class="vp-tag">{{ row.verifyPoint }}</el-tag>
-                </template>
+                <template #default="{ row }">{{ row.title || '未命名用例' }}</template>
               </el-table-column>
-              <el-table-column label="测试步骤" min-width="300" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.steps }}</template>
-              </el-table-column>
-              <el-table-column label="预期结果" min-width="220" show-overflow-tooltip>
-                <template #default="{ row }">{{ row.expected }}</template>
-              </el-table-column>
-              <el-table-column label="来源画布" width="160" show-overflow-tooltip>
+              <el-table-column label="来源画布" width="200" show-overflow-tooltip>
                 <template #default="{ row }">{{ row.sourceCanvas }}</template>
               </el-table-column>
-              <el-table-column label="操作" width="140" align="center" fixed="right">
-                <template #default="{ row }">
-                  <el-button size="small" type="primary" plain :disabled="!canEditSmoke" @click="openSmokeEdit(row)">修改</el-button>
-                  <el-button size="small" type="danger" plain :disabled="!canEditSmoke" @click="deleteSmokeCase(row)">删除</el-button>
-                </template>
-              </el-table-column>
             </el-table>
-            <div v-if="!canEditSmoke" class="smoke-edit-hint">
-              ⚠️ 当前为画布级历史冒烟产物，逐条删除 / 修改需先重新生成任务级冒烟清单；导出功能不受影响。
-            </div>
           </div>
         </div>
       </el-tab-pane>
@@ -266,10 +185,6 @@
         <el-alert v-if="focused && runningMap[focused.id] !== undefined" type="warning" :closable="false" show-icon
           :title="`该画布正在生成中（已运行 ${fmtElapsed(runningMap[focused.id])}）`"
           description="重复提交不会加快进度，只会让同一画布并行跑多份、重复消耗模型额度并互相覆盖产物。请等待完成；若确认线程已中断（如容器重启），可在提交时选择「强制重跑」。" />
-        <el-alert v-if="focused.stage_status === 'needs_rerun'" type="warning" :closable="false" show-icon
-          class="rerun-alert"
-          :title="`需重跑：${rerunInfo(focused).reason}`"
-          description="点下方对应阶段按钮重跑本画布；跑完后该标记会自动清除。" />
 
         <div class="detail-actions">
           <el-button size="small" :loading="busy" @click="runCanvasStage('struct', focused)">🔧 结构化</el-button>
@@ -325,122 +240,13 @@
           :class="{ 'stage-current': focused.current_stage === 3 }"
           @saved="onArtifactSaved" />
 
-        <CanvasArtifactCard title="冒烟测试用例" icon="🔥" kind="json"
+        <CanvasArtifactCard title="冒烟用例" icon="🔥" kind="json"
           field="page_smoke_json" :raw="focused.page_smoke_json"
           :proto-id="protoId" :page-id="focused.id"
           :class="{ 'stage-current': focused.current_stage === 4 }"
           @saved="onArtifactSaved" />
       </div>
     </el-drawer>
-
-    <!-- 冒烟用例逐条编辑（写回 prototype.smoke_json，覆盖式保存） -->
-    <el-dialog v-model="smokeEditVisible" title="✏️ 修改冒烟用例" width="660px"
-      :close-on-click-modal="false">
-      <el-form label-width="90px" size="small">
-        <el-form-item label="用例标题">
-          <el-input v-model="smokeEditForm.title" placeholder="这一步要执行的动作" />
-        </el-form-item>
-        <el-form-item label="测试步骤">
-          <el-input v-model="smokeEditForm.steps" type="textarea" :rows="4"
-            placeholder="用 → 连接的操作串，例如：用 vivo 渠道会员账号登录 → 观察是否进入引导" />
-        </el-form-item>
-        <el-form-item label="预期结果">
-          <el-input v-model="smokeEditForm.expected" type="textarea" :rows="3"
-            placeholder="走通后看到什么：去向页面 / 弹出的内容 / 数据结果，可判定" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button size="small" @click="smokeEditVisible = false">取消</el-button>
-        <el-button size="small" type="primary" :loading="savingSmoke" @click="saveSmokeEdit">保存</el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 画布局部比对：差异弹窗人工确认后才允许替换（不写库的一步在后端） -->
-    <el-dialog v-model="compareDialogVisible" title="🔄 比对结果 · 确认要替换的画布"
-      width="1080px" top="6vh" :close-on-click-modal="false">
-      <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px"
-        title="比对基于当前需求链接重新读取（零模型调用），仅分析勾选的画布；确认后才会写库"
-        :description="`共比对 ${compareItems.length} 张画布，其中 ${compareChangedCount} 张检测到变化；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。只替换下方勾选且判定有变化的画布；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。替换后请重跑这些画布的结构化及后续步骤。`" />
-      <el-alert v-if="compareUnreliable" type="error" :closable="false" show-icon
-        style="margin-bottom: 10px" title="本次读取可能不完整，差异判定仅供参考"
-        description="检测到原型 SPA 渲染异常 / 读取页数少于库中记录 / 重复截图告警：新截图可能不是真实画布内容，「有变化」可能是假阳性。因此下方默认不勾选任何画布，请逐张核对新旧截图预览，确认无误后再手动勾选替换；必要时先配置任务级 Cookie 再重新比对。" />
-      <el-alert v-if="compareWarnings.length" type="warning" :closable="false" show-icon
-        style="margin-bottom: 10px" title="比对提示">
-        <template #default>
-          <div v-for="(w, i) in compareWarnings" :key="i" style="line-height: 1.6">· {{ w }}</div>
-        </template>
-      </el-alert>
-      <el-table :data="compareItems" size="small" border max-height="440">
-        <el-table-column width="50" align="center">
-          <template #default="{ row }">
-            <el-checkbox v-model="row._checked"
-              :disabled="!row.changed || (row.matched_by === 'ambiguous' && !row._chosen)" />
-          </template>
-        </el-table-column>
-        <el-table-column label="画布" width="170">
-          <template #default="{ row }">
-            <div style="font-weight: 600">P{{ row.page_no }} {{ row.page_name || '未命名' }}</div>
-            <div style="font-size: 11px; color: #909399; margin-top: 3px">对齐：{{ matchedLabel(row.matched_by) }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column label="判定" width="130">
-          <template #default="{ row }">
-            <el-tag v-if="row.changed" type="danger" size="small" effect="dark">有变化</el-tag>
-            <el-tag v-else type="info" size="small">无变化</el-tag>
-            <div style="font-size: 11px; color: #909399; margin-top: 4px">
-              截图{{ row.shot_changed === true ? '变' : row.shot_changed === false ? '未变' : '未知' }} ·
-              文本{{ row.text_changed ? '变' : '未变' }}
-            </div>
-            <div style="font-size: 11px; color: #909399">依据 {{ basisLabel(row.basis) }}</div>
-          </template>
-        </el-table-column>
-        <el-table-column label="旧图 / 新图" width="240">
-          <template #default="{ row }">
-            <div style="display: flex; gap: 8px; align-items: flex-start">
-              <div style="flex: 1; text-align: center">
-                <div style="font-size: 11px; color: #909399">旧</div>
-                <el-image v-if="row.old_screenshot" :src="shotUrl(row.old_screenshot)"
-                  :preview-src-list="[shotUrl(row.old_screenshot)]" fit="contain"
-                  style="width: 100%; height: 88px; border: 1px solid #EBEEF5; border-radius: 4px" />
-                <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
-              </div>
-              <div style="flex: 1; text-align: center">
-                <div style="font-size: 11px; color: #909399">新</div>
-                <el-image v-if="row.new_screenshot" :src="shotUrl(row.new_screenshot)"
-                  :preview-src-list="[shotUrl(row.new_screenshot)]" fit="contain"
-                  style="width: 100%; height: 88px; border: 1px solid #EBEEF5; border-radius: 4px" />
-                <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
-              </div>
-            </div>
-          </template>
-        </el-table-column>
-        <el-table-column label="说明 / 手动映射" min-width="220">
-          <template #default="{ row }">
-            <div style="font-size: 12px; line-height: 1.5">{{ row.reason }}</div>
-            <div v-if="row.matched_by === 'ambiguous'" style="margin-top: 6px">
-              <el-select v-model="row._chosen" size="small" placeholder="选择对应的新画布" style="width: 100%">
-                <el-option v-for="c in row.candidates" :key="c.page_no"
-                  :label="`P${c.page_no} ${c.page_name}`" :value="c.page_no" />
-              </el-select>
-            </div>
-            <div v-if="row.old_text_len || row.new_text_len"
-              style="font-size: 11px; color: #909399; margin-top: 4px">
-              文本长度 {{ row.old_text_len }} → {{ row.new_text_len }}
-            </div>
-          </template>
-        </el-table-column>
-      </el-table>
-      <template #footer>
-        <span style="float: left; font-size: 12px; color: #909399; line-height: 32px">
-          已选 <b style="color: #409EFF">{{ compareCheckedCount }}</b> 张待替换
-        </span>
-        <el-button size="small" @click="compareDialogVisible = false">取消</el-button>
-        <el-button size="small" type="danger" :loading="compareReplacing"
-          :disabled="!compareCheckedCount" @click="confirmCompareReplace">
-          替换选中的 {{ compareCheckedCount }} 张画布
-        </el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -475,18 +281,6 @@ export default {
       // 一旦补拉过，后续轮询也必须用全量，避免把抽屉/用例集合刚拿到的大字段清掉。
       _fullLoaded: false,
       _fullLoading: false,
-      // 冒烟直通车生成中标记：后端是独立线程跑、不改变 proto.status，
-      // 前端靠 work_log 里「冒烟直通车完成」的出现判断结束，期间保持轮询并显示进度提示。
-      smokeWaiting: false,
-      _smokeWaitStart: 0,
-      _smokeDoneMark: 0,
-      // 冒烟清单逐条编辑 / 导出（写回 smoke_json，覆盖式保存）
-      exportingSmoke: false,
-      savingSmoke: false,
-      smokeEditVisible: false,
-      // 指向 proto.smoke_json.smoke_testcases 的原始下标，避免按画布筛选后定位错行
-      smokeEditIndex: -1,
-      smokeEditForm: { title: '', steps: '', expected: '' },
       _polling: false,
       pollFailCount: 0,
       // 正在运行的画布（后端进程内锁快照 [{page_id, action, elapsed_sec}]）。
@@ -495,20 +289,6 @@ export default {
       runningPages: [],
       // 任务级（全量/选中联合）运行中：此时单画布提交会被后端 409 拒绝（全量已覆盖该画布）
       protoRunning: null,
-      // 画布局部比对 / 替换：比对是纯读（后端异步），差异弹窗人工确认后才写库
-      compareBusy: false,
-      compareId: '',
-      compareDialogVisible: false,
-      compareItems: [],
-      compareWarnings: [],
-      compareReplacing: false,
-      compareTimer: null,
-      _compareStartAt: 0,
-      // 读取可靠性：链接需登录/cookie 时 SPA 可能不渲染，截图差异是假阳性
-      compareUnreliable: false,
-      compareNewCount: 0,
-      compareDbCount: 0,
-      deletingPages: false,
     }
   },
   computed: {
@@ -523,14 +303,6 @@ export default {
     },
     filteredSmoke() {
       return this.allSmoke.filter(c => this.caseFilter === 'all' || c.sourceCanvasId === this.caseFilter)
-    },
-    // 只有任务级全局清单（proto.smoke_json）支持逐条删除 / 修改：
-    // 画布级 page_smoke_json 是历史产物，写回路径不同，仅开放导出。
-    hasGlobalSmoke() {
-      return !!this.globalSmoke
-    },
-    canEditSmoke() {
-      return this.hasGlobalSmoke && !this.smokeWaiting && !this.busy
     },
     groupedCases() {
       const map = new Map()
@@ -565,105 +337,21 @@ export default {
       }
       return out
     },
-    globalSmoke() {
-      // 任务级冒烟直通车产物：整个需求链接一份全局清单（≤60 条），存 prototype.smoke_json。
-      // 存在即优先展示（用户决策：任务级运行不保留单画布冒烟产物）。
-      try {
-        const g = JSON.parse((this.proto && this.proto.smoke_json) || '{}')
-        if (Array.isArray(g.smoke_testcases) && g.smoke_testcases.length) {
-          return g.smoke_testcases.map((tc, i) => {
-            const inner = tc.testcase || tc
-            return {
-              // 原始下标：删除/修改要精确写回 smoke_json 的对应元素，
-              // 不能按展示序号定位（按画布筛选后序号会错位）。
-              _rawIndex: i,
-              title: inner.title || inner.name || inner.case_name || '',
-              steps: inner.test_steps || inner.steps || '',
-              expected: inner.pass_criteria || inner.expected || '',
-              // 导出禅道 CSV 需要的附加字段（编辑时不展示，但必须原样保留）
-              module: inner.module || tc.module || '',
-              priority: inner.priority || tc.priority || 'P0',
-              precondition: inner.precondition || tc.precondition || '',
-              sourceCanvas: inner._source_page || '',
-              sourceCanvasId: inner._source_pid || null,
-              // verify_point 带 P{页码}- 前缀是为了全局唯一，展示时去掉，避免干扰阅读
-              verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW'
-                ? String(inner.verify_point).replace(/^P\d+-/, '') : '',
-            }
-          })
-        }
-      } catch (e) { /* smoke_json 为空或旧结构时回退画布级聚合 */ }
-      return null
-    },
     allSmoke() {
-      const global = this.globalSmoke
-      if (global) return global
       const out = []
       for (const p of this.pages) {
         const source = this.canvasLabel(p)
         for (const tc of this.parseArr(p.page_smoke_json)) {
           const inner = tc.testcase || tc
           out.push({
+            module: tc.module || inner.module || '',
             title: inner.title || inner.name || inner.case_name || '',
-            steps: inner.test_steps || inner.steps || '',
-            expected: inner.pass_criteria || inner.expected || '',
             sourceCanvas: source,
             sourceCanvasId: p.id,
-            verifyPoint: inner.verify_point && inner.verify_point !== 'MAIN_FLOW' ? inner.verify_point : '',
           })
         }
       }
       return out
-    },
-    smokeMeta() {
-      // 冒烟元数据：条数（suggested/truncated）+ 需求点覆盖（requirement_coverage）。
-      // 有任务级全局清单时读全局 overview，否则聚合各画布 overview。
-      if (this.globalSmoke) {
-        try {
-          const ov = JSON.parse((this.proto && this.proto.smoke_json) || '{}').smoke_overview
-          if (ov) {
-            const c = ov.requirement_coverage
-            return {
-              has: true,
-              suggested: Number(ov.suggested_count) || 0,
-              truncated: !!ov.truncated,
-              generatedAt: ov.generated_at || '',
-              editedAt: ov.last_edited_at || '',
-              coverage: c ? {
-                total: Number(c.total_points) || 0,
-                covered: Number(c.covered_points) || 0,
-                kept: Number(c.kept_points) || 0,
-                missing: Array.isArray(c.missing) ? c.missing : [],
-              } : null,
-            }
-          }
-        } catch (e) { /* 忽略，走画布级聚合 */ }
-      }
-      let suggested = 0, truncated = false, has = false
-      let covTotal = 0, covCovered = 0, missing = [], hasCov = false
-      for (const p of this.pages) {
-        if (this.caseFilter !== 'all' && p.id !== this.caseFilter) continue
-        try {
-          const v = JSON.parse(p.page_smoke_json || '{}')
-          const ov = v && v.smoke_overview
-          if (ov) {
-            has = true
-            suggested += Number(ov.suggested_count) || 0
-            truncated = truncated || !!ov.truncated
-            const c = ov.requirement_coverage
-            if (c) {
-              hasCov = true
-              covTotal += Number(c.total_points) || 0
-              covCovered += Number(c.covered_points) || 0
-              if (Array.isArray(c.missing)) missing = missing.concat(c.missing)
-            }
-          }
-        } catch (e) { /* 非对象结构（如旧数据为数组）跳过 */ }
-      }
-      return {
-        has, suggested, truncated,
-        coverage: hasCov ? { total: covTotal, covered: covCovered, missing } : null,
-      }
     },
     folderGroups() {
       const map = new Map()
@@ -707,52 +395,12 @@ export default {
       const total = (this.filteredPages || []).length
       return selected > 0 && selected < total
     },
-    // 生成冒烟的作用域：看板上勾选了哪些画布，就只对这些画布生成。
-    // 数据库 selected 默认 True ⇒ 新任务默认全选 ⇒ 不传 page_ids，保持「整条需求链接」原行为。
-    // 这里用 this.pages（全量）而非 filteredPages：文件夹筛选只影响查看，
-    // 不该悄悄改变生成范围；真正决定范围的是每个画布自己的勾选框。
-    smokeScope() {
-      const pages = this.pages || []
-      const selected = pages.filter(p => p.selected)
-      const structured = selected.filter(p => (p.current_stage || 0) >= 1)
-      const isAll = pages.length > 0 && selected.length === pages.length
-      return {
-        total: pages.length,
-        selectedCount: selected.length,
-        structuredCount: structured.length,
-        ids: selected.map(p => p.id),
-        isAll,
-        // 按钮文字：部分勾选时带上数量，默认全选不加噪
-        label: (!isAll && selected.length) ? ` (已勾 ${selected.length})` : '',
-      }
-    },
-    smokeScopeHint() {
-      const s = this.smokeScope
-      if (!s.total) return '尚未读取到画布，请先刷新'
-      if (s.isAll) {
-        return `默认对全部 ${s.total} 个画布生成；如需只生成部分，请到「画布任务看板」取消勾选后重试`
-      }
-      if (!s.selectedCount) return '当前未勾选任何画布，请先到「画布任务看板」勾选要生成的画布'
-      return `将仅对勾选的 ${s.selectedCount} 个画布生成（其中 ${s.structuredCount} 个已完成结构化），未勾选的画布不纳入`
-    },
     isRunning() {
       const protoBusy = Boolean(
         this.proto && ['extracting', 'structuring', 'clarifying', 'designing'].includes(this.proto.status)
       )
       const pageBusy = Array.isArray(this.pages) && this.pages.some(p => p && p.stage_status === 'extracting')
       return protoBusy || pageBusy
-    },
-    compareHint() {
-      const s = this.smokeScope
-      if (!s.total) return '尚未读取到画布，请先刷新'
-      if (!s.selectedCount) return '请先在「画布任务看板」勾选要比对的画布'
-      return `将用当前需求链接重新读取并比对勾选的 ${s.selectedCount} 张画布（零模型调用、不写库），确认差异后才替换`
-    },
-    compareChangedCount() {
-      return (this.compareItems || []).filter(x => x.changed).length
-    },
-    compareCheckedCount() {
-      return (this.compareItems || []).filter(x => x._checked).length
     },
   },
   watch: {
@@ -771,11 +419,6 @@ export default {
   },
   beforeDestroy() {
     this.stopPoll()
-    // 离开页面时停掉比对轮询，避免组件已销毁还在发请求
-    if (this.compareTimer) {
-      clearTimeout(this.compareTimer)
-      this.compareTimer = null
-    }
     // 防抖没到点就离开页面时，必须补一次写回，否则最后一次勾选会丢
     if (this._selTimer) {
       clearTimeout(this._selTimer)
@@ -784,192 +427,6 @@ export default {
     }
   },
   methods: {
-    // ---------- 画布局部比对 / 替换 ----------
-    matchedLabel(v) {
-      return ({
-        item_cid: '画布唯一ID', page_no_name: '页码+名称', name_unique: '名称唯一',
-        ambiguous: '同名需手选', not_found: '未找到', no_baseline: '缺旧基线',
-      })[v] || v || '-'
-    },
-    basisLabel(v) {
-      return ({
-        screenshot_sha256: '截图哈希', text_fallback: '文本指纹(截图哈希缺失)', none: '不适用',
-      })[v] || v || '-'
-    },
-    async startCompare() {
-      const s = this.smokeScope
-      if (!s.selectedCount) {
-        this.$message.warning('请先在「画布任务看板」勾选要比对的画布')
-        return
-      }
-      try {
-        await this.$confirm(
-          `将用当前需求链接重新读取原型（零模型调用、不写库），比对勾选的 ${s.selectedCount} 张画布有无变化。\n\n` +
-          `读取会逐页扫描整个链接（约 3-5 分钟），但只分析这 ${s.selectedCount} 张；比对完成后会弹出差异清单，由你确认后才替换。`,
-          '比对选中画布', { type: 'info', confirmButtonText: '开始比对', cancelButtonText: '取消' }
-        )
-      } catch (e) {
-        return
-      }
-      this.compareBusy = true
-      this.compareId = ''
-      try {
-        const res = await request({
-          url: `${this.base()}/${this.protoId}/compare-pages/`,
-          method: 'post',
-          data: { page_ids: s.ids },
-        })
-        this.compareId = res.data.compare_id
-        this._compareStartAt = Date.now()
-        this.$message({
-          type: 'success', duration: 6000, showClose: true,
-          message: res.data.message || '已提交比对，正在轻量重读当前需求链接…',
-        })
-        this.pollCompare()
-      } catch (e) {
-        this.compareBusy = false
-        this.$message.error('提交比对失败：' + (e.response?.data?.detail || e.message))
-      }
-    },
-    pollCompare() {
-      if (this.compareTimer) {
-        clearTimeout(this.compareTimer)
-        this.compareTimer = null
-      }
-      const tick = async () => {
-        if (!this.compareBusy || !this.compareId) return
-        if (Date.now() - this._compareStartAt > 10 * 60 * 1000) {
-          this.compareBusy = false
-          this.$message.error('比对超时（10 分钟），请检查链接是否可访问后重试')
-          return
-        }
-        try {
-          const res = await request({
-            url: `${this.base()}/${this.protoId}/compare-pages/`,
-            method: 'get',
-            params: { compare_id: this.compareId },
-          })
-          const d = res.data
-          if (d.status === 'done') {
-            this.compareBusy = false
-            this.compareUnreliable = !!d.unreliable
-            this.compareNewCount = d.new_page_count || 0
-            this.compareDbCount = d.db_page_count || 0
-            this.compareItems = (d.items || []).map(x => ({
-              ...x,
-              // 读取不可靠时一律不自动勾选，避免把空白页误判成「有变化」而误替换
-              _checked: !!x.changed && !d.unreliable,
-              _chosen: x.matched_by === 'ambiguous' ? null : (x.new_page_no || null),
-            }))
-            this.compareWarnings = d.warnings || []
-            this.compareDialogVisible = true
-            if (!this.compareChangedCount) {
-              this.$message.info('比对完成：勾选的画布都没有检测到变化，无需替换')
-            }
-            return
-          }
-          if (d.status === 'failed') {
-            this.compareBusy = false
-            this.$message.error('比对失败：' + (d.error || '未知错误'))
-            return
-          }
-        } catch (e) {
-          // 单次轮询失败不中断（后端刚重启/网络抖动），继续等下一轮
-        }
-        this.compareTimer = setTimeout(tick, 2000)
-      }
-      this.compareTimer = setTimeout(tick, 2500)
-    },
-    async confirmCompareReplace() {
-      const chosen = (this.compareItems || []).filter(x => x._checked)
-      if (!chosen.length) {
-        this.$message.warning('请勾选要替换的画布')
-        return
-      }
-      const mapping = {}
-      for (const x of chosen) {
-        if (x.matched_by === 'ambiguous') {
-          if (!x._chosen) {
-            this.$message.warning(`P${x.page_no} ${x.page_name} 请先选择对应的新画布`)
-            return
-          }
-          mapping[x.page_id] = x._chosen
-        }
-      }
-      const names = chosen.map(x => `P${x.page_no} ${x.page_name}`).join('、')
-      try {
-        await this.$confirm(
-          `将替换 ${chosen.length} 张画布：${names}。\n\n` +
-          `只覆盖这些画布的原文/标注/截图；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。\n` +
-          `这些画布的旧结构化/澄清/用例产物会保留但已过期，替换后请重跑它们的结构化及后续步骤。`,
-          '确认替换画布', { type: 'warning', confirmButtonText: '确认替换', cancelButtonText: '取消' }
-        )
-      } catch (e) {
-        return
-      }
-      this.compareReplacing = true
-      try {
-        const res = await request({
-          url: `${this.base()}/${this.protoId}/apply-page-replacements/`,
-          method: 'post',
-          data: { compare_id: this.compareId, page_ids: chosen.map(x => x.page_id), mapping },
-        })
-        this.compareDialogVisible = false
-        this.$message({
-          type: 'success', duration: 10000, showClose: true,
-          message: res.data.message || '替换完成',
-        })
-        // 替换后主动清掉图片预览缓存，否则「卡片已换新图、点开详情仍是旧图」
-        this.invalidateShotCache()
-        this.loadDetail()
-      } catch (e) {
-        this.$message.error('替换失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.compareReplacing = false
-      }
-    },
-    /** 删除产品已从原型移除的画布：按 id 精确删，弹窗二次确认（不可逆） */
-    async deleteSelectedPages() {
-      const chosen = (this.pages || []).filter(p => p.selected)
-      if (!chosen.length) {
-        this.$message.warning('请先勾选要删除的画布')
-        return
-      }
-      const names = chosen.map(p => `P${p.page_no} ${p.page_name || '未命名画布'}`).join('、')
-      try {
-        await this.$confirm(
-          `确认删除以下 ${chosen.length} 张画布？\n${names}\n\n` +
-          `⚠️ 该操作不可逆：画布行、逐页产物（需求摘要/澄清/测试点/用例）以及读取产物中对应条目都会被删除。\n` +
-          `其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟/阶段确认）不受影响。\n` +
-          `文件夹筛选只影响查看，不影响本次删除范围。`,
-          '删除画布（不可逆）',
-          { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
-            confirmButtonClass: 'el-button--danger' }
-        )
-      } catch (e) {
-        return
-      }
-      this.deletingPages = true
-      try {
-        const res = await request({
-          url: `${this.base()}/${this.protoId}/delete-pages/`,
-          method: 'post',
-          data: { page_ids: chosen.map(p => p.id) },
-        })
-        this.$message({ type: 'success', duration: 8000, showClose: true,
-          message: res.data.detail || '删除完成' })
-        if (this.focused && chosen.some(p => p.id === this.focused.id)) {
-          this.drawerVisible = false
-          this.focused = null
-        }
-        this.invalidateShotCache()
-        await this.loadDetail()
-      } catch (e) {
-        this.$message.error('删除失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.deletingPages = false
-      }
-    },
     base() {
       // ⚠️ 必须带 `/api` 前缀。后端真实路由是 `path('api/requirement-analysis/', ...)`，
       // 不带 /api 的形态**只有 log-viewer / log-raw 两个别名**，其余接口一律 404。
@@ -993,24 +450,12 @@ export default {
     },
     shotPreviewList(p) {
       if (!p) return []
-      // ⚠️ 缓存必须和「当前截图」绑定（2026-12-02 修复）：
-      // 替换/删除画布后 loadDetail() 用 {...old, ...p} 合并对象，会把旧对象上的
-      // _previewList 一起继承下来（后端数据里没有这个前端私有字段，覆盖不掉），
-      // 结果卡片缩略图（:src 直接读 screenshot）已是新图，点开放大预览仍是旧图。
-      // 用签名校验：screenshot / screenshot_segments 任一变化就立即重算。
-      const sig = (p.screenshot || '') + '|' + (p.screenshot_segments || '')
-      if (p._previewList && p._previewSig === sig) return p._previewList
+      if (p._previewList) return p._previewList
       // 优先使用分段截图（超长画布被拆成多段）；否则仅主图
       const segs = this.parseArr(p.screenshot_segments)
       const list = segs.length ? segs.map(s => this.shotUrl(s)) : (p.screenshot ? [this.shotUrl(p.screenshot)] : [])
-      p._previewSig = sig
       p._previewList = list
       return list
-    },
-    /** 替换/删除画布后主动清掉所有预览缓存，避免 el-image 放大图停留在旧截图 */
-    invalidateShotCache() {
-      ;(this.pages || []).forEach(p => { p._previewList = null; p._previewSig = '' })
-      if (this.focused) { this.focused._previewList = null; this.focused._previewSig = '' }
     },
     canvasLabel(p) {
       return (p.parent_name ? (p.parent_name + ' / ') : '') + (p.page_name || ('P' + p.page_no))
@@ -1046,87 +491,12 @@ export default {
       }
       return map[stage] || { label: '阶段' + stage, type: 'info' }
     },
-    /**
-     * 解析「需重跑」的真实原因（2026-11-06）。
-     *
-     * 后端只在两种情况下写 stage_status=needs_rerun：
-     *   ① 画布产物被人工编辑 → rerun_stages 为下游阶段（摘要/澄清变更=[3,4]，测试点变更=[4]）
-     *   ② 画布级回退 → rerun_stages 为 [N, N+1, N+2, N+3] 连续四段
-     * 这里把阶段号翻译成「因为什么、要重跑哪一步」，避免用户只看到三个字「需重跑」。
-     */
-    rerunInfo(p) {
-      const stages = this.parseArr(p && p.rerun_stages)
-        .map(Number).filter(n => n > 0).sort((a, b) => a - b)
-      const stageNames = { 1: '读取', 2: '结构化', 3: '澄清', 4: '用例' }
-      if (!stages.length) {
-        return { reason: '上游产物变更，下游内容基于旧内容，建议重跑', action: 'design', stages }
-      }
-      // 回退特征：连续四个阶段
-      const isRollback = stages.length === 4
-        && stages.every((s, i) => i === 0 || s === stages[i - 1] + 1)
-      if (isRollback) {
-        const from = stages[0]
-        return {
-          reason: `手动回退到「${stageNames[from] || ('阶段' + from)}」，该画布需重新跑到用例`,
-          action: this.actionOfStage(from),
-          stages,
-        }
-      }
-      if (stages.includes(3)) {
-        return {
-          reason: '摘要或澄清已修改，测试点与冒烟基于旧内容，需重跑测试设计',
-          action: 'design',
-          stages,
-        }
-      }
-      if (stages.includes(4)) {
-        return {
-          reason: '测试点已修改，冒烟基于旧内容，需重新生成用例/冒烟',
-          action: 'generate-cases',
-          stages,
-        }
-      }
-      return {
-        reason: '上游产物变更，下游内容基于旧内容，建议重跑',
-        action: this.actionOfStage(stages[0]),
-        stages,
-      }
-    },
-    actionOfStage(stage) {
-      return ({ 1: 'struct', 2: 'clarify', 3: 'design', 4: 'generate-cases' })[Number(stage)] || 'design'
-    },
-    /** 一键重跑「需重跑」画布：按最小失效阶段选对应动作，跑完后端会自动清掉标记 */
-    async rerunCanvas(p) {
-      const info = this.rerunInfo(p)
-      const actionLabel = {
-        struct: '结构化', clarify: '澄清', design: '测试设计', 'generate-cases': '生成用例/冒烟',
-      }[info.action] || info.action
-      try {
-        await this.$confirm(
-          `将重跑画布「${this.canvasLabel(p)}」的【${actionLabel}】阶段。\n\n` +
-          `原因：${info.reason}\n\n` +
-          '重跑会按当前最新内容重新生成该阶段产物（覆盖旧结果），是否继续？',
-          '重跑确认',
-          { type: 'warning', confirmButtonText: '开始重跑', cancelButtonText: '取消' }
-        )
-      } catch (e) {
-        return
-      }
-      const ok = await this.runCanvasStage(info.action, p)
-      if (ok) {
-        this.$message.success(`已提交【${actionLabel}】重跑，完成后「需重跑」标记会自动消失`)
-      }
-    },
     parseArr(s) {
       if (!s) return []
       if (Array.isArray(s)) return s
       try {
         const v = JSON.parse(s)
-        if (Array.isArray(v)) return v
-        if (v.data && Array.isArray(v.data)) return v.data
-        // 冒烟产物为 {smoke_overview, smoke_testcases} 结构，取其用例数组
-        if (v.smoke_testcases && Array.isArray(v.smoke_testcases)) return v.smoke_testcases
-        return []
+        return Array.isArray(v) ? v : (v.data && Array.isArray(v.data) ? v.data : [])
       } catch (e) {
         return []
       }
@@ -1201,35 +571,9 @@ export default {
           if (found) this.focused = found
         }
         this.pollFailCount = 0
-        if (this.isRunning) this.startPoll()
-        // 刷新页面/关掉再回来时恢复"生成中"跟踪：smokeWaiting 是内存状态会丢。
-        // 用工作日志判断后台线程是否还在跑（最后一次「开始」晚于最后一次「完成」）。
-        if (!this.smokeWaiting) {
-          const wl = this.proto.work_log || ''
-          const lastStart = wl.lastIndexOf('开始冒烟直通车生成')
-          const lastDone = wl.lastIndexOf('冒烟直通车完成')
-          if (lastStart >= 0 && lastStart > lastDone) {
-            this.smokeWaiting = true
-            this._smokeDoneMark = wl.split('冒烟直通车完成').length - 1
-            this._smokeWaitStart = Date.now()
-            this.startPoll()   // 刷新进来时也能继续跟踪进度
-          }
-        }
-        // 冒烟直通车是后台线程，proto.status 不变；靠 work_log 里的完成标记判断结束，
-        // 结束后停止轮询（原逻辑只在 isRunning 时 startPoll、从不 stop，页面会一直刷新）。
-        if (this.smokeWaiting) {
-          const doneCount = (this.proto.work_log || '').split('冒烟直通车完成').length - 1
-          if (doneCount > this._smokeDoneMark) {
-            this.smokeWaiting = false
-            this.stopPoll()
-            this.$message.success('冒烟测试已生成完成')
-          } else if (this._smokeWaitStart && Date.now() - this._smokeWaitStart > 30 * 60 * 1000) {
-            // 后端线程异常退出时不会写「完成」标记，避免无限轮询
-            this.smokeWaiting = false
-            this.stopPoll()
-            this.$message.warning('冒烟生成超过 30 分钟未完成，已停止自动刷新，请查看工作日志确认后端状态')
-          }
-        } else if (!this.isRunning) {
+        if (this.isRunning) {
+          this.startPoll()
+        } else {
           this.stopPoll()
         }
       } catch (e) {
@@ -1416,7 +760,7 @@ export default {
     },
     /** 画布级前置校验：③测试设计/④生成用例依赖①结构化摘要，缺失时给出明确提示 */
     async ensureRequirementReady(page, action) {
-      if (!['design', 'generate-cases', 'smoke-direct'].includes(action)) return true
+      if (!['design', 'generate-cases'].includes(action)) return true
       if (Array.isArray(page.id)) return true            // 批量运行：不逐个确认，直接放行
       if ((page.page_summary || '').trim()) return true  // 已有结构化摘要
       const hasInput = (page.page_clarification || '').trim()
@@ -1433,233 +777,6 @@ export default {
         return true
       } catch (e) {
         return false
-      }
-    },
-    // ---------- 冒烟清单：逐条删除 / 修改 / 导出到禅道 ----------
-    _nowText() {
-      const d = new Date()
-      const p = n => String(n).padStart(2, '0')
-      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
-        `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
-    },
-    _readSmokeDoc() {
-      // 返回完整 doc（保留 smoke_overview）+ 原始用例数组。
-      // 只重写 smoke_testcases，其余字段（生成时间、覆盖率、变更点清单）原样保留。
-      const doc = JSON.parse((this.proto && this.proto.smoke_json) || '{}')
-      const cases = Array.isArray(doc.smoke_testcases) ? doc.smoke_testcases : null
-      if (!cases) throw new Error('冒烟产物结构异常，请重新生成后再编辑')
-      return { doc, cases }
-    },
-    _syncSmokeOverview(doc, cases) {
-      const ov = doc.smoke_overview || (doc.smoke_overview = {})
-      ov.final_count = cases.length
-      ov.total_smoke = cases.length
-      ov.last_edited_at = this._nowText()
-      // 保留的需求点按实际清单重算，避免删完还显示旧的「清单内保留 N 个需求点」
-      const vps = [...new Set(cases.map(tc =>
-        (tc.testcase || tc).verify_point || tc.verify_point)
-        .filter(v => v && v !== 'MAIN_FLOW'))].sort()
-      if (ov.requirement_coverage) {
-        ov.requirement_coverage.kept_points = vps.length
-        ov.requirement_coverage.kept_ids = vps
-      }
-      return doc
-    },
-    async _persistSmoke(doc) {
-      // 复用已有的通用产物编辑接口：field=smoke_json 在后端 EDITABLE_FIELDS 白名单里。
-      // 全程无新增后端接口、无数据库字段变更（零迁移）。
-      const value = JSON.stringify(doc)
-      await request({
-        url: `${this.base()}/${this.protoId}/edit/`,
-        method: 'patch',
-        data: { field: 'smoke_json', value },
-      })
-      // 本地同步一份让 computed 立即重算；切到用例集合后 _fullLoaded=true，
-      // 后续轮询走全量接口，拉回来的是服务端同一份新值，不会把清单刷掉。
-      this.proto.smoke_json = value
-    },
-    openSmokeEdit(row) {
-      if (!this.canEditSmoke) return
-      this.smokeEditIndex = row._rawIndex
-      this.smokeEditForm = {
-        title: row.title || '',
-        steps: row.steps || '',
-        expected: row.expected || '',
-      }
-      this.smokeEditVisible = true
-    },
-    async saveSmokeEdit() {
-      const f = this.smokeEditForm
-      if (!f.title.trim()) {
-        this.$message.warning('用例标题不能为空')
-        return
-      }
-      this.savingSmoke = true
-      try {
-        const { doc, cases } = this._readSmokeDoc()
-        const tc = cases[this.smokeEditIndex]
-        if (!tc) throw new Error('定位不到该用例，请刷新页面后重试')
-        const target = tc.testcase || tc
-        target.title = f.title.trim()
-        target.test_steps = f.steps.trim()
-        target.pass_criteria = f.expected.trim()
-        // 清掉同义旧字段，避免展示时又读回旧值
-        delete target.name; delete target.case_name
-        delete target.steps; delete target.expected
-        if (tc.testcase) {
-          tc.title = target.title
-          tc.test_steps = target.test_steps
-          tc.pass_criteria = target.pass_criteria
-        }
-        this._syncSmokeOverview(doc, cases)
-        await this._persistSmoke(doc)
-        this.smokeEditVisible = false
-        this.$message.success('已保存修改，冒烟清单已更新')
-      } catch (e) {
-        this.$message.error('保存失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.savingSmoke = false
-      }
-    },
-    async deleteSmokeCase(row) {
-      if (!this.canEditSmoke) return
-      try {
-        await this.$confirm(
-          `确定删除冒烟用例「${String(row.title || '未命名用例').slice(0, 40)}」吗？` +
-          '删除后不可撤销（重新生成冒烟会覆盖整份清单）。',
-          '删除冒烟用例',
-          { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-        )
-      } catch (e) {
-        return
-      }
-      this.savingSmoke = true
-      try {
-        const { doc, cases } = this._readSmokeDoc()
-        const idx = row._rawIndex
-        if (idx == null || !cases[idx]) throw new Error('定位不到该用例，请刷新页面后重试')
-        cases.splice(idx, 1)
-        this._syncSmokeOverview(doc, cases)
-        await this._persistSmoke(doc)
-        this.$message.success('已删除，冒烟清单已更新')
-      } catch (e) {
-        this.$message.error('删除失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.savingSmoke = false
-      }
-    },
-    async exportSmokeZentao() {
-      const list = this.filteredSmoke || []
-      if (!list.length) {
-        this.$message.warning('当前没有可导出的冒烟用例')
-        return
-      }
-      this.exportingSmoke = true
-      try {
-        // 复用后端 export-smoke-zentao：POST 用例列表 → 禅道导入字段的 CSV。
-        // 固定口径：整份冒烟压成 1 条用例（标题=文件名，UTF-8 无 BOM），
-        // 不带 BOM 是因为带 BOM 禅道会把首列表头读成 "\ufeff用例标题"、整批判「没有数据」。
-        const cases = list.map(r => ({
-          title: r.title || '',
-          steps: r.steps || '',
-          expected: r.expected || '',
-          module: r.module || '',
-          priority: r.priority || 'P0',
-          precondition: r.precondition || '',
-          sourceCanvas: r.sourceCanvas || '',
-        }))
-        const rawTitle = (this.proto && this.proto.title) || (`任务#${this.protoId}`)
-        const safeTitle = String(rawTitle).replace(/[\\/:*?"<>|]/g, '_')
-        const caseName = `${safeTitle}_冒烟测试`
-        const res = await request({
-          url: `${this.base()}/${this.protoId}/export-smoke-zentao/`,
-          method: 'post',
-          data: { cases, format: 'csv', encode: 'utf-8', layout: 'single', case_title: caseName },
-          responseType: 'blob',
-        })
-        const fileName = `${caseName}.csv`
-        const url = window.URL.createObjectURL(res.data)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = fileName
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
-        window.URL.revokeObjectURL(url)
-        this.$message({
-          type: 'success', duration: 8000, showClose: true,
-          message: `已导出 1 条用例「${caseName}」→ ${fileName}，内含 ${cases.length} 个步骤。` +
-            `禅道导入时编码选 UTF-8，并选好所属模块。`,
-        })
-      } catch (e) {
-        this.$message.error('导出失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.exportingSmoke = false
-      }
-    },
-    async runTaskSmokeDirect() {
-      // 任务级冒烟直通车：生成一份全局冒烟清单（≤60 条，不落单画布产物）。
-      // 看板上勾了哪些画布，就只对这些画布生成；默认全选 = 整条需求链接。
-      if (this.busy) return
-      const scope = this.smokeScope
-      if (!scope.total) {
-        this.$message.warning('尚未读取到画布，请先刷新页面')
-        return
-      }
-      if (!scope.selectedCount) {
-        this.$message.warning('当前未勾选任何画布，请先在「画布任务看板」勾选要生成的画布')
-        return
-      }
-      // 注意：看板首屏是 light 模式，不含 page_summary，只能用 current_stage 判断结构化完成度
-      const structPages = (this.pages || []).filter(p => p.selected && (p.current_stage || 0) >= 1)
-      if (!structPages.length) {
-        this.$message.warning('勾选的画布都还没完成结构化，请先运行「🔧 结构化」')
-        return
-      }
-      const scopeDesc = scope.isAll
-        ? `本任务全部 ${structPages.length} 个已结构化画布`
-        : `勾选的 ${scope.selectedCount} 个画布（其中 ${structPages.length} 个已结构化）`
-      const skipTip = (scope.selectedCount > structPages.length)
-        ? `\n其中 ${scope.selectedCount - structPages.length} 个画布尚未结构化，本次会被跳过。`
-        : ''
-      const rangeTip = scope.isAll
-        ? ''
-        : '\n未勾选的画布不会纳入本次生成（如需全量，请先「全选当前画布」）。'
-      try {
-        await this.$confirm(
-          `将对${scopeDesc}生成一份全局冒烟测试用例` +
-          `（整个需求链接共用上限 60 条，跨画布统筹排序，预计需要几分钟）。` +
-          skipTip + rangeTip + '\n\n是否继续？',
-          '生成冒烟测试',
-          { type: 'info', confirmButtonText: '开始生成', cancelButtonText: '取消' }
-        )
-      } catch (e) {
-        return
-      }
-      this.busy = true
-      try {
-        // 记录提交前的完成标记数量，用于轮询时判断本次生成是否结束
-        this._smokeDoneMark = (this.proto?.work_log || '').split('冒烟直通车完成').length - 1
-        await request({
-          url: `${this.base()}/${this.protoId}/smoke-direct/`,
-          method: 'post',
-          // 全选不传 page_ids：后端按任务级默认全量，行为与历史一致。
-          // 部分勾选传勾选画布 id：后端按 id 精确定位，同名画布不会被误纳入。
-          data: scope.isAll ? {} : { page_ids: scope.ids },
-        })
-        this.smokeWaiting = true
-        this._smokeWaitStart = Date.now()
-        // 重新生成期间先把旧清单标记为"过期"，避免用户把旧结果当成新结果
-        this.$message.success('已提交，正在后台生成（约 2-5 分钟），完成后会自动提示并刷新列表')
-        // 切到「用例集合」页签并补拉全量详情（冒烟产物 smoke_json 轻量模式不返回），
-        // 这样生成进度和结果能直接展示，不用用户手动切页签。
-        this.activeTab = 'cases'
-        this.ensureFullDetail()
-        this.startPoll()
-      } catch (e) {
-        this.$message.error('提交失败：' + (e.response?.data?.detail || e.message))
-      } finally {
-        this.busy = false
       }
     },
     /**
@@ -1751,11 +868,7 @@ export default {
           }
         })
         if (!Array.isArray(page.id)) {
-          const actionLabel = {
-            struct: '结构化', clarify: '澄清', design: '测试设计',
-            'generate-cases': '生成用例', 'smoke-direct': '生成冒烟测试',
-          }[action] || this.stageMeta(page.current_stage, page.stage_status).label
-          this.$message.success(`已为画布「${this.canvasLabel(page)}」提交【${actionLabel}】的运行请求`)
+          this.$message.success(`已为画布「${this.canvasLabel(page)}」提交${this.stageMeta(page.current_stage, page.stage_status).label}的运行请求`)
         }
         this.startPoll()
         // 返回成功标志：调用方（onFolderBatchAction）据此决定要不要提示"已提交"。
@@ -1876,16 +989,6 @@ export default {
     .page-name { font-weight: 600; font-size: 14px; }
     .card-progress { margin: 10px 0 6px; }
     .card-meta { font-size: 12px; color: #909399; }
-    .card-rerun {
-      font-size: 12px;
-      line-height: 1.6;
-      color: #e6a23c;
-      background: #fdf6ec;
-      border: 1px solid #faecd8;
-      border-radius: 4px;
-      padding: 4px 8px;
-      margin-top: 6px;
-    }
     .card-error { font-size: 12px; color: #f56c6c; margin: 6px 0; }
     .card-actions { display: flex; gap: 8px; margin-top: 8px; }
   }
@@ -1896,18 +999,7 @@ export default {
     margin-bottom: 12px;
     .cases-count { color: #606266; font-size: 13px; }
   }
-  .smoke-block { margin-top: 18px;
-    .smoke-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
-    h4 { margin: 0; display: flex; align-items: center; flex-wrap: wrap; }
-    .smoke-head-actions { flex-shrink: 0; }
-    .smoke-meta { font-size: 13px; font-weight: normal; color: #909399; }
-    .smoke-time { margin-left: 10px; font-size: 12px; font-weight: normal; color: #b1b3b8; }
-    .coverage-tag { margin-left: 10px; font-weight: normal; }
-    .coverage-alert { margin-bottom: 8px; }
-    .miss-item { font-size: 12px; line-height: 1.7; color: #606266; }
-    .vp-tag { margin-left: 6px; }
-    .smoke-edit-hint { margin-top: 6px; font-size: 12px; color: #909399; }
-  }
+  .smoke-block { margin-top: 18px; h4 { margin: 0 0 8px; } }
   .canvas-detail {
     .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
     .detail-steps { margin: 12px 0 18px; }
