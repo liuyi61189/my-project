@@ -1103,6 +1103,27 @@ class ZentaoExportFormatTests(SimpleTestCase):
         self.assertEqual(row['步骤'], '1. 未命名冒烟用例')
         self.assertEqual(row['预期'], '1.')
 
+    def test_multi_existing_step_numbering_not_duplicated(self):
+        """步骤自带「1. 2.」时不能再叠一层，否则导出成 `1. 1. xxx`。"""
+        headers, rows = self._rows([{
+            'title': 'A', 'steps': '1. 打开页面\n2. 点击按钮',
+            'expected': '1. 页面正常\n2. 提交成功',
+        }])
+        row = dict(zip(headers, rows[0]))
+        self.assertEqual(row['步骤'].split('\n'), ['1. 打开页面', '2. 点击按钮'])
+        self.assertEqual(row['预期'].split('\n'), ['1. 页面正常', '2. 提交成功'])
+
+    def test_multi_leading_decimal_text_kept(self):
+        """`1.5 秒后点击` 是正文不是序号，不能被删成 `5 秒后点击`。
+
+        只有「数字. 空白」才算序号，点号后没有空白的按正文原样保留。
+        """
+        headers, rows = self._rows([{
+            'title': 'B', 'steps': '1.5 秒后点击保存', 'expected': '保存成功',
+        }])
+        row = dict(zip(headers, rows[0]))
+        self.assertEqual(row['步骤'], '1. 1.5 秒后点击保存')
+
     def test_csv_has_no_bom(self):
         """禅道读到 UTF-8 BOM 会把首列表头变成 "\\ufeff用例标题"，
         必填字段匹配不上 → 整批报「没有数据」。导出的字节必须以「"」，不能是 EF BB BF。"""

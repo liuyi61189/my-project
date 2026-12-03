@@ -2650,6 +2650,8 @@ def _build_zentao_rows(cases):
             step_items = [str(s).strip() for s in raw_steps if str(s).strip()]
         else:
             step_items = [s.strip() for s in re.split(r'\r?\n', str(raw_steps)) if s.strip()]
+        # 先剥离自带序号，再统一编号：否则「步骤本身已带 1.」时会导出成 `1. 1. xxx`
+        step_items = _strip_step_numbers(step_items)
         if not step_items:
             # 步骤为空时用标题兜底：禅道里没有步骤的用例无法执行
             step_items = [title]
@@ -2660,6 +2662,7 @@ def _build_zentao_rows(cases):
             exp_items = [str(e).strip() for e in raw_exp if str(e).strip()]
         else:
             exp_items = [e.strip() for e in re.split(r'\r?\n', str(raw_exp)) if e.strip()]
+        exp_items = _strip_step_numbers(exp_items)
         n = len(step_items)
         if len(exp_items) == n:
             pass
@@ -2679,7 +2682,34 @@ def _build_zentao_rows(cases):
     return list(ZENTAO_IMPORT_HEADERS), rows
 
 
-_STEP_NO_RE = re.compile(r'^\s*\d+\s*[.、)．]\s*')
+# 步骤序号前缀。不同分隔符区别对待：
+# - `1.` 后面必须跟空白或行尾，否则正文 `1.5 秒后点击` 会被误删成 `5 秒后点击`；
+# - `1、` `1)` `1．` 不会被数字连写，无歧义，不要求空白。
+# 序号最多 3 位：再多就不是步骤编号了，同时避免 `2026. 计划` 这类年份被当成序号。
+_STEP_NO_RE = re.compile(r'^\s*\d{1,3}\s*(?:[、)．]\s*|\.(?:\s+|$))')
+
+
+def _strip_step_numbers(items):
+    """去掉步骤/预期里**已经自带**的「序号.」前缀，保持原顺序。
+
+    为什么要成组判断，而不是逐条无脑剥离：
+    - 上游步骤若已带 `1. xxx`（AI 生成、人工编辑、字符串形态的 steps 都可能），
+      再拼一次序号就成了 `1. 1. xxx` → 禅道步骤列观感很差；
+    - 但正文本身也可能以数字开头（`1.5 秒后点击保存`），逐条宽松正则会误删成
+      `5 秒后点击保存`。
+
+    所以只有当**多数条目**都呈 `数字 + 分隔符` 形状时，才认定这批是自带套序号并整体
+    剥离；否则一律原样返回（宁可多一层序号，也不能改坏步骤内容）。
+    阈值取 60%，容许人工删掉个别序号后仍能被正确识别。
+    """
+    items = [str(s).strip() for s in (items or []) if str(s).strip()]
+    if not items:
+        return []
+    hits = sum(1 for s in items if _STEP_NO_RE.match(s))
+    need = max(1, (len(items) * 3 + 4) // 5)      # ceil(0.6 * n)
+    if hits >= need:
+        items = [_STEP_NO_RE.sub('', s).strip() for s in items]
+    return [s for s in items if s]
 
 
 def _case_step_and_expected(c):
@@ -2689,16 +2719,14 @@ def _case_step_and_expected(c):
         items = [str(s).strip() for s in raw_steps if str(s).strip()]
     else:
         items = [s.strip() for s in re.split(r'\r?\n', str(raw_steps)) if s.strip()]
-    items = [_STEP_NO_RE.sub('', s).strip() for s in items]
-    items = [s for s in items if s]
+    items = _strip_step_numbers(items)
 
     raw_exp = c.get('expected') or ''
     if isinstance(raw_exp, list):
         exps = [str(e).strip() for e in raw_exp if str(e).strip()]
     else:
         exps = [e.strip() for e in re.split(r'\r?\n', str(raw_exp)) if e.strip()]
-    exps = [_STEP_NO_RE.sub('', e).strip() for e in exps]
-    exps = [e for e in exps if e]
+    exps = _strip_step_numbers(exps)
     return ' → '.join(items), '；'.join(exps)
 
 
@@ -2748,7 +2776,10 @@ def modao_export_smoke_zentao(request, pk):
     cases = None
     encode = 'utf-8'
     fmt = 'csv'
-    layout = 'single'          # single=整份冒烟压成 1 条用例；multi=每条冒烟 1 条用例
+    # 默认值保持 multi（=历史行为：每条冒烟 1 条用例），避免不带 layout 的旧调用
+    # （脚本 / Postman / 其它页面）在无感知的情况下被改成「整份压成 1 条」。
+    # 前端 ModaoCanvasBoard.vue 导出按钮显式传 layout=single，不受此默认值影响。
+    layout = 'multi'
     case_title = ''
 
     if request.method == 'POST':
@@ -2756,12 +2787,12 @@ def modao_export_smoke_zentao(request, pk):
         cases = data.get('cases')
         encode = (data.get('encode') or 'utf-8').lower()
         fmt = (data.get('format') or 'csv').lower()
-        layout = (data.get('layout') or 'single').lower()
+        layout = (data.get('layout') or 'multi').lower()
         case_title = data.get('case_title') or ''
     else:
         encode = (request.GET.get('encode') or 'utf-8').lower()
         fmt = (request.GET.get('format') or 'csv').lower()
-        layout = (request.GET.get('layout') or 'single').lower()
+        layout = (request.GET.get('layout') or 'multi').lower()
         case_title = request.GET.get('case_title') or ''
 
     if not cases:
