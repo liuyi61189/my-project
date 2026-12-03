@@ -146,22 +146,35 @@ def _fmt_elapsed(sec):
     return '%d 分 %02d 秒' % (mins, secs)
 
 
-def _lock_run_or_409(request, proto, action, page_ids):
+def _lock_run_or_409(request, proto, action, page_ids, verb=None):
     """统一并发锁入口：任务级与画布级互斥，画布之间可并行。
 
     返回 ``(keys, error_response)``；keys 必须在 job 的 finally 里交给 ``_release_runs``。
+
+    verb（2026-12-03 新增）：调用方的动作动词（如 '删除' / '替换'）。
+    默认 None = 生成语境，409 文案会引导「勾选强制重跑后再提交」；
+    删除/替换入口**没有**这个勾选项，不传 verb 会让用户去找一个不存在的按钮，
+    所以非生成类调用必须传 verb。
     """
     force = bool(request.data.get('force_run')) if hasattr(request, 'data') else False
+    # 生成语境：线程中断可强制重跑；其它动作只能等当前批跑完
+    op_tail = ('若确认原线程已中断，可勾选「强制重跑」后再提交。' if not verb
+               else '请等这些画布跑完后再%s。' % verb)
 
     if page_ids:
         # 画布级：任务级全量在跑时拒绝（全量已经覆盖这些画布，再跑就是重复消耗）
         running_proto = _running_proto_run(proto.pk)
         if running_proto and not force:
+            if verb:
+                hint = ('全量运行正在写所有画布，此时%s会与它互相覆盖，'
+                        '请等全量结束后再%s。' % (verb, verb))
+            else:
+                hint = ('全量运行已覆盖所有画布，单独再跑同一批画布只会重复消耗模型额度。'
+                        '若确认原线程已中断，可勾选「强制重跑」后再提交。')
             return [], Response({
-                'detail': '该任务正在全量生成中（%s，动作 %s），本次未启动。'
-                          '全量运行已覆盖所有画布，单独再跑同一批画布只会重复消耗模型额度。'
-                          '若确认原线程已中断，可勾选「强制重跑」后再提交。'
-                          % (_fmt_elapsed(running_proto['elapsed_sec']), running_proto['action'] or '-'),
+                'detail': '该任务正在全量生成中（%s，动作 %s），本次未%s。'
+                          % (_fmt_elapsed(running_proto['elapsed_sec']),
+                             running_proto['action'] or '-', verb or '启动') + hint,
                 'proto_running': running_proto,
             }, status=http_status.HTTP_409_CONFLICT)
 
@@ -178,10 +191,10 @@ def _lock_run_or_409(request, proto, action, page_ids):
             parts.append('%s（已运行 %s）' % (
                 names.get(c['page_id'], '画布#%s' % c['page_id']),
                 _fmt_elapsed(c['elapsed_sec'])))
+        head = ('以下画布正在生成中，本次未启动（避免同一画布并行跑多份、重复消耗模型额度）：'
+                if not verb else '以下画布正在生成中，本次未%s：' % verb)
         return [], Response({
-            'detail': '以下画布正在生成中，本次未启动（避免同一画布并行跑多份、重复消耗模型额度）：'
-                      + '、'.join(parts)
-                      + '。若确认原线程已中断（如容器重启），可勾选「强制重跑」后再提交。',
+            'detail': head + '、'.join(parts) + '。' + op_tail,
             'conflicts': conflicts,
         }, status=http_status.HTTP_409_CONFLICT)
 
@@ -2812,7 +2825,7 @@ def modao_export_smoke_zentao(request, pk):
 from apps.requirement_analysis.modao_workflow import (  # noqa: E402
     compare_pages_for_proto, apply_replacements_for_proto,
     read_compare_status, write_compare_status, prune_compare_status,
-    delete_pages_for_proto,
+    delete_pages_for_proto, add_pages_for_proto,
 )
 
 
@@ -2934,10 +2947,15 @@ def modao_compare_pages(request, pk):
 
 @api_view(['POST'])
 def modao_apply_page_replacements(request, pk):
-    """人工确认后执行按 id 局部替换：只写确认且判定有变化的画布行。
+    """人工确认后按三类差异同步画布（2026-12-03）。
 
-    任务级全局产物（requirement_summary / clarification_log / testcases_json /
-    smoke_json / stage_confirmations）一律不动；其余画布行也不动。
+    比对结果天然有三类差异，这里一次提交、按顺序执行：
+      1. ``delete_page_ids``：新原型里已找不到的画布 → 走「删除画布」
+         （含 fused 需求、需求摘要段、任务级聚合旧条目、澄清独占项等清理）；
+      2. ``add_page_nos``：新原型里新增、库里没有的画布 → 建 ModaoPage 行 +
+         extracted_json 条目（不调模型，产物由用户后续重跑）；
+      3. ``page_ids`` + ``mapping``：内容有变化的画布 → 局部替换（清该画布旧产物）。
+    三类互不依赖，可任意组合；其余画布一律不动。
     """
     proto = get_object_or_404(ModaoPrototype, pk=pk)
     if not _user_can_access_proto(request.user, proto):
@@ -2951,39 +2969,74 @@ def modao_apply_page_replacements(request, pk):
     if data.get('status') != 'done':
         return Response({'detail': '比对尚未完成，请稍后再试'},
                         status=http_status.HTTP_400_BAD_REQUEST)
+
+    def _int_list(key):
+        try:
+            return [int(x) for x in (request.data.get(key) or [])]
+        except (TypeError, ValueError):
+            raise ValueError(f'{key} 必须是整数数组')
+
     try:
-        page_ids = [int(x) for x in (request.data.get('page_ids') or [])]
-    except (TypeError, ValueError):
-        return Response({'detail': 'page_ids 必须是整数数组'},
+        page_ids = _int_list('page_ids')
+        delete_ids = _int_list('delete_page_ids')
+        add_nos = _int_list('add_page_nos')
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    if not (page_ids or delete_ids or add_nos):
+        return Response({'detail': '没有勾选任何要同步的画布'},
                         status=http_status.HTTP_400_BAD_REQUEST)
-    if not page_ids:
-        return Response({'detail': '没有确认要替换的画布'},
-                        status=http_status.HTTP_400_BAD_REQUEST)
-    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
-    page_ids = [x for x in page_ids if x in valid_ids]
-    if not page_ids:
+
+    valid_ids = set(proto.pages.filter(id__in=page_ids + delete_ids).values_list('id', flat=True))
+    if request.data.get('page_ids') and not [x for x in page_ids if x in valid_ids]:
         return Response({'detail': '勾选的画布不属于该任务'},
                         status=http_status.HTTP_400_BAD_REQUEST)
+    if request.data.get('delete_page_ids') and not [x for x in delete_ids if x in valid_ids]:
+        return Response({'detail': '勾选要删除的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    page_ids = [x for x in page_ids if x in valid_ids]
+    delete_ids = [x for x in delete_ids if x in valid_ids]
     mapping = request.data.get('mapping') or {}
     if not isinstance(mapping, dict):
         mapping = {}
 
-    # 与生成阶段互斥：替换会写这 3 行并补 OCR，用画布级锁防止与正在跑的线程互相覆盖
-    lock_keys, err = _lock_run_or_409(request, proto, 'replace-pages', page_ids)
+    # 与生成阶段互斥：同步会写行并补 OCR，用画布级锁防止与正在跑的线程互相覆盖；
+    # 只新增（没有命中任何现存行）时退化为任务级锁，避免与生成线程同时改 extracted_json。
+    # verb='同步'：该入口没有「强制重跑」勾选项，409 文案不能引导用户去找它
+    lock_ids = sorted(set(page_ids) | set(delete_ids))
+    lock_keys, err = _lock_run_or_409(request, proto, 'replace-pages', lock_ids, verb='同步')
     if err is not None:
         return err
     try:
-        from apps.requirement_analysis.models import AIModelConfig
-        vision_cfg = (AIModelConfig.objects.filter(role='writer_vision_ocr', is_active=True).first()
-                      or AIModelConfig.objects.filter(role='writer_vision', is_active=True).first())
-        result = apply_replacements_for_proto(
-            proto, data, page_ids, mapping=mapping, vision_config=vision_cfg)
-        return Response(result)
+        out = {'replaced': 0, 'deleted': 0, 'added': 0, 'skipped': [], 'messages': []}
+        if delete_ids:
+            d = delete_pages_for_proto(proto, delete_ids)
+            out['deleted'] = d.get('deleted', 0)
+            out['messages'].append(d.get('detail', ''))
+        if add_nos:
+            a = add_pages_for_proto(proto, data, add_nos)
+            created = a.get('created') or []
+            out['added'] = len(created)
+            out['skipped'].extend(a.get('skipped') or [])
+            if created:
+                out['messages'].append(
+                    '新增 %d 张画布（%s）' % (len(created), '、'.join(
+                        f'P{c["page_no"]} {c["page_name"]}' for c in created)))
+        if page_ids:
+            from apps.requirement_analysis.models import AIModelConfig
+            vision_cfg = (AIModelConfig.objects.filter(role='writer_vision_ocr', is_active=True).first()
+                          or AIModelConfig.objects.filter(role='writer_vision', is_active=True).first())
+            r = apply_replacements_for_proto(
+                proto, data, page_ids, mapping=mapping, vision_config=vision_cfg)
+            out['replaced'] = r.get('updated', 0)
+            out['skipped'].extend(r.get('skipped') or [])
+            out['messages'].append(r.get('message', ''))
+        out['message'] = '；'.join(x for x in out['messages'] if x)
+        return Response(out)
     except ValueError as e:
         return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
     except Exception as e:  # noqa: BLE001
-        logger.error(f'[画布局部替换] 失败: {e}\n{traceback.format_exc()[:1500]}')
-        return Response({'detail': f'替换失败：{e}'},
+        logger.error(f'[画布同步] 失败: {e}\n{traceback.format_exc()[:1500]}')
+        return Response({'detail': f'同步失败：{e}'},
                         status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
     finally:
         _release_runs(lock_keys)
@@ -3015,7 +3068,8 @@ def modao_delete_pages(request, pk):
                         status=http_status.HTTP_400_BAD_REQUEST)
 
     # 与生成/替换互斥：避免删行时另一个线程正在写同一批画布
-    lock_keys, err = _lock_run_or_409(request, proto, 'delete-pages', page_ids)
+    # verb='删除'：该入口没有「强制重跑」勾选项，409 文案不能引导用户去找它
+    lock_keys, err = _lock_run_or_409(request, proto, 'delete-pages', page_ids, verb='删除')
     if err is not None:
         return err
     try:

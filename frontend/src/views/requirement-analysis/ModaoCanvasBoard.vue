@@ -266,11 +266,11 @@
     </el-drawer>
 
     <!-- 画布局部比对：差异弹窗人工确认后才允许替换（不写库的一步在后端） -->
-    <el-dialog v-model="compareDialogVisible" title="🔄 比对结果 · 确认要替换的画布"
-      width="1080px" top="6vh" :close-on-click-modal="false">
+    <el-dialog v-model="compareDialogVisible" title="🔄 比对结果 · 确认要同步的画布"
+      width="1120px" top="5vh" :close-on-click-modal="false">
       <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px"
         title="比对基于当前需求链接重新读取（零模型调用），仅分析勾选的画布；确认后才会写库"
-        :description="`共比对 ${compareItems.length} 张画布，其中 ${compareChangedCount} 张检测到变化；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。只替换下方勾选且判定有变化的画布；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。替换后请重跑这些画布的结构化及后续步骤。`" />
+        :description="`共比对 ${compareItems.length} 张画布：有变化 ${compareChangedCount} 张、原型中已不存在 ${compareMissingItems.length} 张、原型新增 ${compareAdditions.length} 张；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。三类差异可分别勾选后一次同步（替换 / 删除 / 新增），其余画布与其它产物按对应规则处理。`" />
       <el-alert v-if="compareUnreliable" type="error" :closable="false" show-icon
         style="margin-bottom: 10px" title="本次读取可能不完整，差异判定仅供参考"
         description="检测到原型 SPA 渲染异常 / 读取页数少于库中记录 / 重复截图告警：新截图可能不是真实画布内容，「有变化」可能是假阳性。因此下方默认不勾选任何画布，请逐张核对新旧截图预览，确认无误后再手动勾选替换；必要时先配置任务级 Cookie 再重新比对。" />
@@ -280,23 +280,30 @@
           <div v-for="(w, i) in compareWarnings" :key="i" style="line-height: 1.6">· {{ w }}</div>
         </template>
       </el-alert>
-      <el-table :data="compareItems" size="small" border max-height="440">
+      <div class="cmp-section-title">① 内容有变化 → 替换</div>
+      <el-table :data="compareReplaceItems" size="small" border max-height="360">
         <el-table-column width="50" align="center">
           <template #default="{ row }">
             <el-checkbox v-model="row._checked"
               :disabled="!row.changed || (row.matched_by === 'ambiguous' && !row._chosen)" />
           </template>
         </el-table-column>
-        <el-table-column label="画布" width="170">
+        <el-table-column label="画布" width="190">
           <template #default="{ row }">
             <div style="font-weight: 600">P{{ row.page_no }} {{ row.page_name || '未命名' }}</div>
+            <div v-if="row.name_changed && row.new_page_name"
+              style="font-size: 11px; color: #E6A23C; margin-top: 2px">
+              新名：{{ row.new_page_name }}（内容相似 {{ row.content_sim }}）
+            </div>
             <div style="font-size: 11px; color: #909399; margin-top: 3px">对齐：{{ matchedLabel(row.matched_by) }}</div>
           </template>
         </el-table-column>
-        <el-table-column label="判定" width="130">
+        <el-table-column label="判定" width="150">
           <template #default="{ row }">
             <el-tag v-if="row.changed" type="danger" size="small" effect="dark">有变化</el-tag>
             <el-tag v-else type="info" size="small">无变化</el-tag>
+            <el-tag v-if="row.name_changed" type="warning" size="small"
+              style="margin-left: 4px">改名</el-tag>
             <div style="font-size: 11px; color: #909399; margin-top: 4px">
               截图{{ row.shot_changed === true ? '变' : row.shot_changed === false ? '未变' : '未知' }} ·
               文本{{ row.text_changed ? '变' : '未变' }}
@@ -340,14 +347,84 @@
           </template>
         </el-table-column>
       </el-table>
+      <div v-if="compareMissingItems.length" class="cmp-section-title">
+        ② 原型中已不存在 → 删除画布（不可逆：连带清理该画布全部产物）
+      </div>
+      <el-table v-if="compareMissingItems.length" :data="compareMissingItems" size="small"
+        border max-height="260">
+        <el-table-column width="50" align="center">
+          <template #default="{ row }"><el-checkbox v-model="row._checked" /></template>
+        </el-table-column>
+        <el-table-column label="画布" width="200">
+          <template #default="{ row }">
+            <div style="font-weight: 600">P{{ row.page_no }} {{ row.page_name || '未命名' }}</div>
+            <div style="font-size: 11px; color: #909399; margin-top: 3px">对齐：{{ matchedLabel(row.matched_by) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="库中旧图" width="130">
+          <template #default="{ row }">
+            <el-image v-if="row.old_screenshot" :src="shotUrl(row.old_screenshot)"
+              :preview-src-list="[shotUrl(row.old_screenshot)]" fit="contain"
+              style="width: 100%; height: 72px; border: 1px solid #EBEEF5; border-radius: 4px" />
+            <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="说明" min-width="260">
+          <template #default="{ row }">
+            <div style="font-size: 12px; line-height: 1.5">{{ row.reason }}</div>
+            <div style="font-size: 11px; color: #909399; margin-top: 4px">
+              勾选后按「删除画布」处理：该画布的行、逐页产物、结构化需求、摘要段落、
+              测试点/用例/冒烟里的旧条目都会被清理。
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div v-if="compareAdditions.length" class="cmp-section-title">
+        ③ 原型中新出现 → 新增画布（只建空行，产物需你后续重跑）
+      </div>
+      <el-table v-if="compareAdditions.length" :data="compareAdditions" size="small"
+        border max-height="260">
+        <el-table-column width="50" align="center">
+          <template #default="{ row }"><el-checkbox v-model="row._checked" /></template>
+        </el-table-column>
+        <el-table-column label="新画布" width="200">
+          <template #default="{ row }">
+            <div style="font-weight: 600">P{{ row.page_no }} {{ row.page_name || '未命名' }}</div>
+            <div style="font-size: 11px; color: #909399; margin-top: 3px">{{ row.folder || '未分组' }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="新图" width="130">
+          <template #default="{ row }">
+            <el-image v-if="row.screenshot" :src="shotUrl(row.screenshot)"
+              :preview-src-list="[shotUrl(row.screenshot)]" fit="contain"
+              style="width: 100%; height: 72px; border: 1px solid #EBEEF5; border-radius: 4px" />
+            <span v-else style="font-size: 11px; color: #C0C4CC">无截图</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="说明" min-width="260">
+          <template #default="{ row }">
+            <div style="font-size: 12px; line-height: 1.5">
+              库里没有这张画布（页号与名称都不冲突），勾选后新增一行并纳入后续流程。
+            </div>
+            <div style="font-size: 11px; color: #909399; margin-top: 4px">
+              文本长度 {{ row.text_len }}；新增画布默认不生成任何产物，需你运行结构化 → 澄清 → 测试点 → 用例。
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+
       <template #footer>
         <span style="float: left; font-size: 12px; color: #909399; line-height: 32px">
-          已选 <b style="color: #409EFF">{{ compareCheckedCount }}</b> 张待替换
+          已选
+          <b style="color: #409EFF">{{ compareReplacePicked.length }}</b> 替换 ·
+          <b style="color: #F56C6C">{{ compareMissingPicked.length }}</b> 删除 ·
+          <b style="color: #67C23A">{{ compareAddPicked.length }}</b> 新增
         </span>
         <el-button size="small" @click="compareDialogVisible = false">取消</el-button>
         <el-button size="small" type="danger" :loading="compareReplacing"
-          :disabled="!compareCheckedCount" @click="confirmCompareReplace">
-          替换选中的 {{ compareCheckedCount }} 张画布
+          :disabled="!compareSyncTotal" @click="confirmCompareSync">
+          同步选中的 {{ compareSyncTotal }} 张画布
         </el-button>
       </template>
     </el-dialog>
@@ -398,6 +475,8 @@ export default {
       compareId: '',
       compareDialogVisible: false,
       compareItems: [],
+      // 比对三类差异：items（含 changed/missing）+ additions（原型新增）
+      compareAdditions: [],
       compareWarnings: [],
       compareReplacing: false,
       compareTimer: null,
@@ -538,8 +617,27 @@ export default {
     compareChangedCount() {
       return (this.compareItems || []).filter(x => x.changed).length
     },
-    compareCheckedCount() {
-      return (this.compareItems || []).filter(x => x._checked).length
+    /** ① 内容有变化（含无法自动对齐、需手动选新页的） */
+    compareReplaceItems() {
+      return (this.compareItems || []).filter(x => !x.missing)
+    },
+    /** ② 新原型里已不存在 → 勾选即删除 */
+    compareMissingItems() {
+      return (this.compareItems || []).filter(x => x.missing)
+    },
+    compareReplacePicked() {
+      return this.compareReplaceItems.filter(x => x._checked)
+    },
+    compareMissingPicked() {
+      return this.compareMissingItems.filter(x => x._checked)
+    },
+    compareAddPicked() {
+      return (this.compareAdditions || []).filter(x => x._checked)
+    },
+    compareSyncTotal() {
+      return this.compareReplacePicked.length
+        + this.compareMissingPicked.length
+        + this.compareAddPicked.length
     },
   },
   watch: {
@@ -575,12 +673,14 @@ export default {
     matchedLabel(v) {
       return ({
         item_cid: '画布唯一ID', page_no_name: '页码+名称', name_unique: '名称唯一',
-        ambiguous: '同名需手选', not_found: '未找到', no_baseline: '缺旧基线',
+        content: '内容相似(疑似改名)', ambiguous: '同名需手选',
+        not_found: '未找到', no_baseline: '缺旧基线',
       })[v] || v || '-'
     },
     basisLabel(v) {
       return ({
-        screenshot_sha256: '截图哈希', text_fallback: '文本指纹(截图哈希缺失)', none: '不适用',
+        screenshot_sha256: '截图哈希', text_fallback: '文本指纹(截图哈希缺失)',
+        name_changed: '名称变更', none: '不适用',
       })[v] || v || '-'
     },
     async exportSmokeZentao() {
@@ -700,14 +800,19 @@ export default {
             this.compareDbCount = d.db_page_count || 0
             this.compareItems = (d.items || []).map(x => ({
               ...x,
-              // 读取不可靠时一律不自动勾选，避免把空白页误判成「有变化」而误替换
-              _checked: !!x.changed && !d.unreliable,
+              // 读取不可靠时一律不自动勾选，避免把空白页误判成「有变化」而误替换；
+              // 「原型中已不存在」是删除操作（不可逆），一律默认不勾选。
+              _checked: !!x.changed && !x.missing && !d.unreliable,
               _chosen: x.matched_by === 'ambiguous' ? null : (x.new_page_no || null),
             }))
+            // 新增画布默认不勾选：新增会往库里建行，交给用户显式确认
+            this.compareAdditions = (d.additions || []).map(x => ({ ...x, _checked: false }))
             this.compareWarnings = d.warnings || []
             this.compareDialogVisible = true
-            if (!this.compareChangedCount) {
-              this.$message.info('比对完成：勾选的画布都没有检测到变化，无需替换')
+            if (!this.compareChangedCount
+                && !this.compareMissingItems.length
+                && !this.compareAdditions.length) {
+              this.$message.info('比对完成：库中画布与原型一致，无需同步')
             }
             return
           }
@@ -723,14 +828,16 @@ export default {
       }
       this.compareTimer = setTimeout(tick, 2500)
     },
-    async confirmCompareReplace() {
-      const chosen = (this.compareItems || []).filter(x => x._checked)
-      if (!chosen.length) {
-        this.$message.warning('请勾选要替换的画布')
+    async confirmCompareSync() {
+      const replaceItems = (this.compareReplaceItems || []).filter(x => x._checked)
+      const missingItems = (this.compareMissingItems || []).filter(x => x._checked)
+      const addItems = (this.compareAdditions || []).filter(x => x._checked)
+      if (!replaceItems.length && !missingItems.length && !addItems.length) {
+        this.$message.warning('请至少勾选一类要同步的画布')
         return
       }
       const mapping = {}
-      for (const x of chosen) {
+      for (const x of replaceItems) {
         if (x.matched_by === 'ambiguous') {
           if (!x._chosen) {
             this.$message.warning(`P${x.page_no} ${x.page_name} 请先选择对应的新画布`)
@@ -739,13 +846,33 @@ export default {
           mapping[x.page_id] = x._chosen
         }
       }
-      const names = chosen.map(x => `P${x.page_no} ${x.page_name}`).join('、')
+      const label = x => `P${x.page_no} ${x.page_name || '未命名'}`
+      const blocks = []
+      if (replaceItems.length) {
+        const renamed = replaceItems.filter(x => x.name_changed && x.new_page_name)
+        blocks.push(`【替换 ${replaceItems.length} 张】${replaceItems.map(label).join('、')}\n`
+          + '  只覆盖原文/标注/截图；这些画布的旧派生产物（摘要/澄清/测试点/用例/冒烟/AI原始）'
+          + '会被清空，融合需求与聚合里的旧条目一并摘除。'
+          + (renamed.length
+            ? `\n  其中 ${renamed.length} 张鉴定为「改名」，会同步更新库中画布名：`
+              + renamed.map(x => `${x.page_name} → ${x.new_page_name}`).join('、')
+              + '（摘要段头/模块拆分/融合需求里的旧名一起改）。'
+            : ''))
+      }
+      if (missingItems.length) {
+        blocks.push(`【删除 ${missingItems.length} 张】${missingItems.map(label).join('、')}\n`
+          + '  ⚠️ 不可逆：画布行、逐页产物、结构化需求、摘要段落、测试点/用例/冒烟旧条目都会清理。')
+      }
+      if (addItems.length) {
+        blocks.push(`【新增 ${addItems.length} 张】${addItems.map(label).join('、')}\n`
+          + '  只建空行并纳入后续流程，不生成任何产物。')
+      }
       try {
         await this.$confirm(
-          `将替换 ${chosen.length} 张画布：${names}。\n\n` +
-          `只覆盖这些画布的原文/标注/截图；其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟）均不动。\n` +
-          `这些画布的旧结构化/澄清/用例产物会保留但已过期，替换后请重跑它们的结构化及后续步骤。`,
-          '确认替换画布', { type: 'warning', confirmButtonText: '确认替换', cancelButtonText: '取消' }
+          `将同步以下画布：\n\n${blocks.join('\n\n')}\n\n` +
+          `其余画布不受影响；替换/删除会使原「生成用例批准」失效，需重新确认。\n` +
+          `同步后请按 结构化 → 澄清 → 测试点 → 用例 依次重跑对应画布。`,
+          '确认同步画布', { type: 'warning', confirmButtonText: '确认同步', cancelButtonText: '取消' }
         )
       } catch (e) {
         return
@@ -755,24 +882,35 @@ export default {
         const res = await request({
           url: `${this.base()}/${this.protoId}/apply-page-replacements/`,
           method: 'post',
-          data: { compare_id: this.compareId, page_ids: chosen.map(x => x.page_id), mapping },
+          data: {
+            compare_id: this.compareId,
+            page_ids: replaceItems.map(x => x.page_id),
+            mapping,
+            delete_page_ids: missingItems.map(x => x.page_id),
+            add_page_nos: addItems.map(x => x.page_no),
+          },
         })
         this.compareDialogVisible = false
         this.$message({
           type: 'success', duration: 10000, showClose: true,
-          message: res.data.message || '替换完成',
+          message: res.data.message || '同步完成',
         })
-        // 替换后主动清掉图片预览缓存，否则「卡片已换新图、点开详情仍是旧图」
+        // 同步后主动清掉图片预览缓存，否则「卡片已换新图、点开详情仍是旧图」
         this.invalidateShotCache()
         this.loadDetail()
       } catch (e) {
-        this.$message.error('替换失败：' + (e.response?.data?.detail || e.message))
+        // 409 = 画布正在生成中（后端已给出画布名与已运行时长），提示「未同步」而非「同步失败」
+        const st = e.response?.status
+        this.$message.error((st === 409 ? '未同步：' : '同步失败：')
+          + (e.response?.data?.detail || e.message))
       } finally {
         this.compareReplacing = false
       }
     },
     /** 删除产品已从原型移除的画布：按 id 精确删，弹窗二次确认（不可逆） */
     async deleteSelectedPages() {
+      // 防重入：确认框关掉到请求返回之间按钮虽已 loading，但函数仍可能被重复触发
+      if (this.deletingPages) return
       const chosen = (this.pages || []).filter(p => p.selected)
       if (!chosen.length) {
         this.$message.warning('请先勾选要删除的画布')
@@ -782,8 +920,12 @@ export default {
       try {
         await this.$confirm(
           `确认删除以下 ${chosen.length} 张画布？\n${names}\n\n` +
-          `⚠️ 该操作不可逆：画布行、逐页产物（需求摘要/澄清/测试点/用例）以及读取产物中对应条目都会被删除。\n` +
-          `其余画布、任务级全局产物（需求摘要/澄清/用例/冒烟/阶段确认）不受影响。\n` +
+          `⚠️ 该操作不可逆：画布行、逐页产物（摘要/澄清/测试点/用例）、读取产物中的页面条目，\n` +
+          `以及结构化需求条目、需求摘要对应段落、模块拆分里的画布名都会被删除；\n` +
+          `该画布独占的模块会整体移除（连同其 PCI/风险条目），后续不再为它生成任何测试点。\n` +
+          `全局测试点/用例/冒烟/AI原始/已采纳汇总里由该画布产出的条目会被扣除，\n` +
+          `澄清清单里只由该画布提出的条目会被清除（其它画布也提出过的、人工补充的都保留）。\n` +
+          `已有 Excel 与质量报告作废；因测试点变化，原「生成用例批准」会失效，需重新确认。\n` +
           `文件夹筛选只影响查看，不影响本次删除范围。`,
           '删除画布（不可逆）',
           { type: 'warning', confirmButtonText: '确认删除', cancelButtonText: '取消',
@@ -808,7 +950,10 @@ export default {
         this.invalidateShotCache()
         await this.loadDetail()
       } catch (e) {
-        this.$message.error('删除失败：' + (e.response?.data?.detail || e.message))
+        // 409 = 画布正在生成中，删除只能等它跑完（没有强制重跑入口），故与 runCanvasStage 一致用「未删除」
+        const st = e.response?.status
+        this.$message.error((st === 409 ? '未删除：' : '删除失败：')
+          + (e.response?.data?.detail || e.message))
       } finally {
         this.deletingPages = false
       }
@@ -1331,6 +1476,15 @@ export default {
 </script>
 
 <style scoped lang="scss">
+/* 比对弹窗的三段式分组标题（替换 / 删除 / 新增） */
+.cmp-section-title {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+  padding-left: 8px;
+  border-left: 3px solid #409EFF;
+}
 .canvas-board {
   padding: 16px 20px 40px;
   .page-header {

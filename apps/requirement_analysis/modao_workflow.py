@@ -6022,11 +6022,83 @@ def _cmp_page_key(entry):
             str((entry or {}).get('page_name') or '').strip())
 
 
+CMP_CONTENT_SIM_THRESHOLD = 0.55
+_SIM_TEXT_LIMIT = 6000
+
+
+def _sim_norm_text(raw, limit=_SIM_TEXT_LIMIT):
+    """比对用文本归一：去掉所有空白并截断（原型 DOM 文本可达几万字）。"""
+    return re.sub(r'\s+', '', str(raw or ''))[:limit]
+
+
+def text_similarity(a, b):
+    """字符 3-gram Jaccard 相似度（0~1）。
+
+    用于「cid 变了、名字也变了」时判断是不是同一张画布。
+    选 3-gram Jaccard 而不是 difflib.SequenceMatcher：几万字文本下快一个量级，
+    且对局部文案增删不敏感 —— 改名/挪页场景恰好需要这种鲁棒性。
+    """
+    sa, sb = _sim_norm_text(a), _sim_norm_text(b)
+    if not sa or not sb:
+        return 0.0
+    if sa == sb:
+        return 1.0
+    if len(sa) < 3 or len(sb) < 3:
+        return 1.0 if sa == sb else 0.0
+    na = {sa[i:i + 3] for i in range(len(sa) - 2)}
+    nb = {sb[i:i + 3] for i in range(len(sb) - 2)}
+    union = na | nb
+    return (len(na & nb) / float(len(union))) if union else 0.0
+
+
+def cmp_match_by_content(old_entry, new_pages, used_nos=None,
+                         threshold=CMP_CONTENT_SIM_THRESHOLD):
+    """名字对不上时的兜底：按**内容**判断「还是同一张画布」（改名 / 挪页）。
+
+    只按名字判会把「改名」拆成「删除旧 + 新增新」，旧画布的产物会全部丢失。
+    判据：
+      - 截图 sha256 完全相同 → 直接认定（画面一字未改）；
+      - 否则按文本 3-gram Jaccard，最高分且 ≥ 阈值才认定。
+    多个候选都达到「接近最高分」（差 ≤0.05）→ ``ambiguous_content``，交人工选，
+    绝不瞎配。
+
+    返回 (new_page|None, matched_by, candidates, sim)，
+    matched_by ∈ {'content', 'ambiguous_content', 'none'}。
+    """
+    used = {int(x) for x in (used_nos or [])}
+    old_sha = str((old_entry or {}).get('screenshot_sha256') or '').strip()
+    real = lambda s: bool(s) and not s.startswith(('path:', 'artifacts:'))  # noqa: E731
+    scored = []
+    for np_ in new_pages or []:
+        if int(np_.get('page_no') or 0) in used:
+            continue
+        new_sha = str(np_.get('screenshot_sha256') or '').strip()
+        if real(old_sha) and real(new_sha) and old_sha == new_sha:
+            sim = 1.0
+        else:
+            sim = text_similarity((old_entry or {}).get('text'), np_.get('text'))
+        scored.append((sim, np_))
+    if not scored:
+        return None, 'none', [], 0.0
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[0][0]
+    if top < threshold:
+        return None, 'none', [], top
+    hits = [p for s, p in scored if s >= threshold and s >= top - 0.05]
+    if len(hits) == 1:
+        return hits[0], 'content', [], top
+    return None, 'ambiguous_content', [{
+        'page_no': p.get('page_no'), 'page_name': p.get('page_name'),
+        'item_cid': p.get('item_cid') or '', 'screenshot': p.get('screenshot') or '',
+    } for p in hits], top
+
+
 def cmp_match_new_page(old_entry, new_pages):
     """旧画布条目 → 新读取页的对齐，返回 (new_page|None, matched_by, candidates)。
 
     优先级：item_cid（墨刀 data-cid，全局唯一，最可靠）→ (page_no, page_name)
-    → 名字唯一。同名且 cid 已变（产品删了重建画布）时返回 ambiguous + 全部候选，
+    → 名字唯一 → **内容相似度**（改名/挪页兜底，见 ``cmp_match_by_content``）。
+    同名且 cid 已变（产品删了重建画布）时返回 ambiguous + 全部候选，
     交前端人工选映射，**绝不按名字随便挑一张**。
     """
     old_cid = str((old_entry or {}).get('item_cid') or '').strip()
@@ -6151,6 +6223,8 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
             'old_screenshot': str((old_entry or {}).get('screenshot') or ''),
             'new_screenshot': '', 'new_page_no': None,
             'candidates': [], 'reason': '',
+            # missing=True：新原型里已经没有这张画布（对齐结果 not_found）→ 走删除
+            'missing': False,
         }
         if old_entry is None:
             items.append({**base, 'matched_by': 'no_baseline', 'changed': False,
@@ -6159,27 +6233,65 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
                           'reason': '库里找不到该画布的旧基线（extracted_json 缺条目），不参与替换'})
             continue
         np_, matched_by, cands = cmp_match_new_page(old_entry, new_pages)
+        # cid / 名字都对不上时再按**内容**找一次：改名、挪页、产品重建画布都很常见，
+        # 只按名字判会被拆成「删除旧 + 新增新」，旧画布的产物会全部丢失。
+        _content_sim = 0.0
+        if np_ is None and matched_by in ('not_found', 'ambiguous'):
+            _used_nos = {int(x['new_page_no']) for x in items if x.get('new_page_no')}
+            _np2, _mb2, _cands2, _sim2 = cmp_match_by_content(old_entry, new_pages, _used_nos)
+            _content_sim = _sim2
+            if _mb2 == 'content':
+                np_, matched_by, cands = _np2, 'content', []
+            elif _mb2 == 'ambiguous_content':
+                matched_by, cands = 'ambiguous', _cands2
         base['candidates'] = [{
             'page_no': c.get('page_no'), 'page_name': c.get('page_name'),
             'item_cid': c.get('item_cid') or '', 'screenshot': c.get('screenshot') or '',
         } for c in cands]
         if np_ is None:
+            _missing = matched_by == 'not_found'
             items.append({**base, 'matched_by': matched_by, 'changed': False,
                           'shot_changed': None, 'text_changed': False, 'basis': 'none',
                           'old_sha': str(old_entry.get('screenshot_sha256') or '')[:16],
                           'new_sha': '', 'old_text_len': len(str(old_entry.get('text') or '')),
-                          'new_text_len': 0,
-                          'reason': ('新链接里有多个同名画布，无法自动判定对应关系，请在下拉框手动选一张'
-                                     if matched_by == 'ambiguous' else '新链接中未找到对应画布，保持原样')})
+                          'new_text_len': 0, 'missing': _missing,
+                          'name_changed': False,
+                          'content_sim': round(_content_sim, 3),
+                          'reason': ('新链接里有多个画布内容高度相似，无法自动判定对应关系，请在下拉框手动选一张'
+                                     if matched_by == 'ambiguous'
+                                     else '新链接中已找不到该画布（名字与内容都不匹配，产品可能已删除），'
+                                          '勾选后将按「删除画布」处理')})
             continue
+        _old_ident = (int(row.page_no or 0), (row.page_name or '').strip())
+        _new_ident = _cmp_page_key(np_)
+        # 只把「名字变了」当改名。page_no 是每次读取按顺序重编的序号，库里行号来自
+        # 历史那一次读取，两者天然可能不同 —— 若用 (page_no, name) 整对比，
+        # 产品只是挪了顺序就会把所有画布判成「改名 + 有变化」，全是噪声。
+        _name_changed = _new_ident[1] != _old_ident[1]
         info = cmp_change_info(old_entry, np_)
+        # 内容一致、只是名字/页码变了（疑似改名）也要进「待替换」，否则库里名字永远对不上
+        if _name_changed and not info['changed']:
+            info['changed'] = True
+            info['basis'] = 'name_changed'
+        if matched_by == 'content':
+            _reason = (f'名称/页码变了（P{_old_ident[0]} {_old_ident[1] or "未命名"} → '
+                       f'P{_new_ident[0]} {_new_ident[1] or "未命名"}），内容相似度 '
+                       f'{_content_sim:.2f}，判定为同一画布改名；勾选后会先更新库中名称再替换内容')
+        elif _name_changed:
+            _reason = ('名称/页码变了（疑似改名），内容也有变化；勾选后会先更新库中名称再替换内容'
+                       if info['changed'] else '名称/页码变了')
+        else:
+            _reason = ('截图内容已变化' if info['changed'] and info['basis'] == 'screenshot_sha256'
+                       else '文本内容变化（截图哈希缺失，按文本判定）' if info['changed']
+                       else '未检测到变化，无需替换')
         base.update({
             'new_screenshot': str(np_.get('screenshot') or ''),
             'new_page_no': np_.get('page_no'),
+            'new_page_name': str(np_.get('page_name') or ''),
             'matched_by': matched_by,
-            'reason': ('截图内容已变化' if info['changed'] and info['basis'] == 'screenshot_sha256'
-                       else '文本内容变化（截图哈希缺失，按文本判定）' if info['changed']
-                       else '未检测到变化，无需替换'),
+            'name_changed': _name_changed,
+            'content_sim': round(_content_sim, 3),
+            'reason': _reason,
         })
         # cid 变了但页码没变时按「页码+名称」对齐是可靠的，但产品可能重排过页面，
         # 必须在弹窗里显式提醒人工核对新旧截图，避免静默错配。
@@ -6211,6 +6323,15 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
                  '截图分段不完整', '宽画布预扩展失败', '截图可能不完整')
     unreliable = any(any(k in str(w) for k in _bad_keys) for w in warnings)
 
+    # —— 新增画布：新原型里出现、库里完全没有对应行的页 ——
+    # 必须用**全部**库行判定：比对可能只勾了部分画布，未勾选的存量画布不能被误判成新增。
+    additions = compute_new_page_additions(
+        proto.pages.all(), new_pages,
+        exclude_page_nos={int(it['new_page_no']) for it in items if it.get('new_page_no')})
+    if additions:
+        warnings.append(
+            f'新原型中检测到 {len(additions)} 张库里没有的画布；如需纳入需在弹窗勾选「新增」')
+
     payload = {
         'proto_id': proto.id,
         'compare_id': compare_id,
@@ -6219,6 +6340,8 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
         'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
         'progress': '比对完成',
         'items': items,
+        'additions': additions,
+        'missing_count': sum(1 for it in items if it.get('missing')),
         'new_pages': [cmp_slim_page(p) for p in new_pages],
         'warnings': warnings[:20],
         'unreliable': unreliable,
@@ -6237,11 +6360,236 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
     return payload
 
 
+def compute_new_page_additions(db_rows, new_pages, exclude_page_nos=None):
+    """比对里的第三类差异：新原型有、库里完全没有的画布。
+
+    ⚠️ 必须用**全部**库行判定 —— 比对允许只勾选部分画布，未勾选的存量画布
+    绝不能因为「本次没参与比对」而被判成新增（否则会重复建行）。
+    判定保守：页号+名称完全相同、或名称已在库里出现过，都不算新增
+    （宁可漏判让用户手工处理，也不要建出重名/重号的画布行）。
+    返回 [{page_no, page_name, folder, parent_name, screenshot, text_len}]。
+    """
+    known_keys = {(int(getattr(r, 'page_no', 0) or 0),
+                   (getattr(r, 'page_name', '') or '').strip()) for r in (db_rows or [])}
+    known_names = {k[1] for k in known_keys}
+    # exclude_page_nos：已被「内容相似度」认领的新页（疑似改名）不能同时算新增
+    excluded = {int(x) for x in (exclude_page_nos or [])}
+    out = []
+    for p in (new_pages or []):
+        no = int(p.get('page_no') or 0)
+        name = str(p.get('page_name') or '').strip()
+        if no in excluded:
+            continue
+        if (no, name) in known_keys or name in known_names:
+            continue
+        out.append({
+            'page_no': no, 'page_name': name,
+            'folder': p.get('folder') or '', 'parent_name': p.get('parent_name') or '',
+            'screenshot': p.get('screenshot') or '',
+            'text_len': len(str(p.get('text') or '')),
+        })
+    return out
+
+
+def add_pages_for_proto(proto, compare_payload, page_nos):
+    """把「新原型里新增的画布」落库（ModaoPage 行 + extracted_json.pages 条目）。
+
+    第三类差异（原型新增画布）在比对阶段只以 ``payload['additions']`` 呈现，
+    由用户在弹窗勾选后才写库；未勾选的一律不建行。
+
+    - 只建行，不调用任何模型（结构化等由用户后续自己跑）；
+    - 已存在「同页号+同名称」或同名称的行一律跳过（防止重复建行 / 与存量画布撞名）；
+    - 新增行默认 ``selected=True``（用户是主动勾选要纳入的），``current_stage=0 / done``；
+    - 不动任何任务级产物（新画布还没有产物可言）。
+    返回 {'created': [{id, page_no, page_name}], 'skipped': [原因]}。
+    """
+    by_no = {int(p.get('page_no') or 0): p for p in (compare_payload.get('new_pages') or [])}
+    wanted = []
+    for x in (page_nos or []):
+        try:
+            _no = int(x)
+        except (TypeError, ValueError):
+            continue
+        if _no in by_no and _no not in wanted:
+            wanted.append(_no)
+    if not wanted:
+        raise ValueError('没有勾选要新增的画布')
+
+    existing_keys = {(int(r.page_no or 0), (r.page_name or '').strip())
+                     for r in proto.pages.all()}
+    existing_names = {k[1] for k in existing_keys}
+    now = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S')
+
+    try:
+        data = json.loads(proto.extracted_json or '{}')
+    except Exception:  # noqa: BLE001
+        data = {}
+    pages_list = data.get('pages') or []
+
+    created, skipped = [], []
+    for _no in wanted:
+        np_ = by_no[_no]
+        name = str(np_.get('page_name') or '').strip()
+        if (_no, name) in existing_keys or name in existing_names:
+            skipped.append(f'P{_no} {name or "未命名"} 库中已存在，跳过新增')
+            continue
+        page = proto.pages.create(
+            page_no=_no,
+            page_name=name,
+            parent_name=str(np_.get('parent_name') or ''),
+            folder=str(np_.get('folder') or ''),
+            text=str(np_.get('text') or ''),
+            annotations=json.dumps(np_.get('annotations') or [], ensure_ascii=False),
+            screenshot=str(np_.get('screenshot') or ''),
+            screenshot_segments=json.dumps(np_.get('screenshot_segments') or [],
+                                          ensure_ascii=False),
+            selected=True,
+            recognition_note='',
+            current_stage=0,
+            stage_status='done',
+            work_log=f'[{now}] 由「比对原型」新增（新原型第{_no}页），待运行结构化及后续步骤\n',
+        )
+        entry = cmp_slim_page(np_)
+        entry['page_no'], entry['page_name'] = _no, name
+        pages_list.append(entry)
+        existing_keys.add((_no, name))
+        existing_names.add(name)
+        created.append({'id': getattr(page, 'id', None), 'page_no': _no, 'page_name': name})
+
+    if created:
+        data['pages'] = pages_list
+        meta = data.get('generation_meta') or {}
+        meta['last_compare_add_at'] = now
+        meta['last_compare_add_pages'] = [f'P{c["page_no"]} {c["page_name"]}'
+                                          for c in created]
+        data['generation_meta'] = meta
+        proto.extracted_json = json.dumps(data, ensure_ascii=False)
+        proto.work_log = (proto.work_log or '') + (
+            f'[{now}] 按比对结果新增 {len(created)} 张画布'
+            f'（{"、".join(meta["last_compare_add_pages"])}）；'
+            f'其余画布与任务级产物未改动。请为这些画布运行结构化及后续步骤。\n')
+        proto.save(update_fields=['extracted_json', 'work_log'])
+    return {'created': created, 'skipped': skipped}
+
+
+def rename_page_references(proto, data, renames, occupied_names=None):
+    """把「改名 / 挪页」传播到所有按名字引用画布的结构（2026-12-03）。
+
+    内容相似度匹配出来的「疑似改名」若只改 ModaoPage 行，其它结构里还是旧名，
+    下次比对又会判成「删除 + 新增」。所以这里一并改：
+      - ``extracted_json.pages[]`` 的 page_no / page_name
+      - ``module_split.modules[].sub_pages``
+      - ``extracted_json.fused_requirements[].source_pages``
+      - ``requirement_summary`` 段头 ``# ===== 画布：<name> =====``
+      - ``dedup_audit_json[].page``
+
+    ⚠️ 旧名仍被别的画布使用（同名）时**不传播**：这些结构只有名字、没有 page_no，
+    改一处就会把另一张画布的引用一起改掉。
+    返回 (summary, module_split, dedup, counts, skipped)。
+    """
+    counts = {'pages': 0, 'sub_pages': 0, 'fused': 0, 'summary': 0, 'dedup': 0}
+    skipped = []
+    occupied = {str(n or '').strip() for n in (occupied_names or []) if str(n or '').strip()}
+    summary = getattr(proto, 'requirement_summary', '') or ''
+    split = getattr(proto, 'module_split', '') or ''
+    dedup = getattr(proto, 'dedup_audit_json', '') or ''
+    pages_list = data.get('pages') or []
+    fused = data.get('fused_requirements')
+    fused = fused if isinstance(fused, list) else None
+
+    pairs = []
+    for old_name, new_name, old_no, new_no in (renames or []):
+        old_name = str(old_name or '').strip()
+        new_name = str(new_name or '').strip()
+        if old_name == new_name and int(old_no or 0) == int(new_no or 0):
+            continue
+        if old_name and old_name in occupied:
+            skipped.append(f'「{old_name}」仍有同名画布存活，未传播改名（请手工核对）')
+            continue
+        pairs.append((old_name, new_name, int(old_no or 0), int(new_no or 0)))
+
+    for old_name, new_name, old_no, new_no in pairs:
+        for e in pages_list:
+            if isinstance(e, dict) and _cmp_page_key(e) == (old_no, old_name):
+                e['page_no'], e['page_name'] = new_no, new_name
+                counts['pages'] += 1
+
+        if split.strip():
+            try:
+                import yaml
+                doc = yaml.safe_load(split)
+            except Exception:  # noqa: BLE001
+                doc = None
+            if isinstance(doc, dict) and isinstance(doc.get('modules'), list):
+                touched = False
+                for mod in doc['modules']:
+                    subs = mod.get('sub_pages') if isinstance(mod, dict) else None
+                    if not isinstance(subs, list):
+                        continue
+                    new_subs = [new_name if str(s or '').strip() == old_name else s
+                                for s in subs]
+                    if new_subs != subs:
+                        mod['sub_pages'] = new_subs
+                        counts['sub_pages'] += 1
+                        touched = True
+                if touched:
+                    try:
+                        import yaml
+                        split = yaml.safe_dump(doc, allow_unicode=True,
+                                               sort_keys=False, width=120)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        if fused is not None and old_name:
+            for item in fused:
+                if not isinstance(item, dict):
+                    continue
+                src = item.get('source_pages')
+                if not isinstance(src, list):
+                    continue
+                new_src = [new_name if str(s or '').strip() == old_name else s for s in src]
+                if new_src != src:
+                    item['source_pages'] = new_src
+                    counts['fused'] += 1
+
+        if summary and old_name:
+            pat = re.compile(
+                r'^(#\s*=+\s*画布[：:]\s*)%s(\s*=+\s*)$' % re.escape(old_name), re.M)
+            summary, n = pat.subn(lambda m: f'{m.group(1)}{new_name}{m.group(2)}', summary)
+            counts['summary'] += n
+
+        if dedup:
+            try:
+                arr = json.loads(dedup)
+            except Exception:  # noqa: BLE001
+                arr = None
+            if isinstance(arr, list):
+                n = 0
+                for it in arr:
+                    if isinstance(it, dict) and str(it.get('page') or '').strip() == old_name:
+                        it['page'] = new_name
+                        n += 1
+                if n:
+                    counts['dedup'] += n
+                    dedup = json.dumps(arr, ensure_ascii=False)
+    return summary, split, dedup, counts, skipped
+
+
 def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
                                  vision_config=None):
-    """按 page_id 局部替换用户确认的画布；任务级全局产物一律不动。
+    """按 page_id 局部替换用户确认的画布，并把「这些画布的旧产物」全部失效。
 
     只处理「比对结果中判定有变化」且用户勾选的行；无变化 / 未定位到新页的一律跳过。
+
+    2026-12-03 与「删除画布」对齐（替换 = 该画布只反映新内容）：
+    - 清空被替换画布的派生产物：页面摘要 / 澄清 / 测试点 / 用例 / 冒烟 / AI原始快照；
+    - 摘掉 fused_requirements 里由这些画布支撑的条目（否则重跑结构化仍读旧需求）；
+    - 摘掉需求摘要里这些画布的旧段、去重审计里这些画布的旧条目；
+    - 从任务级聚合（测试点/用例/冒烟/AI原始/已采纳汇总）里扣除这些画布的旧贡献，
+      用例/测试点真变了则 Excel 与质量报告一并作废；
+    - 只丢掉「只由这些画布提出」的澄清项（其它画布也提出的保留）；
+    - 其余画布、pci/risks、status/current_stage/stage_confirmations 不动，
+      批准是否失效交给 case_generation_fingerprint 自然判定。
     """
     items = {int(it.get('page_id')): it for it in (compare_payload.get('items') or [])}
     new_pages = compare_payload.get('new_pages') or []
@@ -6319,11 +6667,32 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
             logger.warning(f'[比对替换] 补 OCR 整体失败（不阻断替换）: {e}')
 
     now = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S')
+    page_by_id = {}
+    for pid, _it, _np in plan:
+        _page = proto.pages.filter(id=pid).first()
+        if _page:
+            page_by_id[pid] = _page
+    # 贡献快照必须在「清空画布级派生产物」之前取，否则拿不到旧测试点/用例
+    removed_contrib = snapshot_page_contributions(list(page_by_id.values()))
+    planned_ids = {pid for pid, _i, _n in plan}
+    occupied_names = {(getattr(_p, 'page_name', '') or '').strip()
+                      for _p in proto.pages.all() if _p.id not in planned_ids}
+
     updated = []
+    renames = []
     for pid, it, np_ in plan:
-        page = proto.pages.filter(id=pid).first()
+        page = page_by_id.get(pid)
         if not page:
             continue
+        # 「内容相似度 → 疑似改名」命中的画布：先更新行身份（page_no/page_name），
+        # 否则库里名字永远对不上，下次比对又会被判成「删除 + 新增」。
+        _old_ident = (int(page.page_no or 0), (page.page_name or '').strip())
+        # 只同步「名字」：page_no 是读取序号不是稳定身份，改它会连带 key 大挪移
+        _new_ident = (_old_ident[0], str(np_.get('page_name') or _old_ident[1]).strip())
+        _renamed = _new_ident != _old_ident
+        if _renamed:
+            renames.append((_old_ident[1], _new_ident[1], _old_ident[0], _new_ident[0]))
+            page.page_no, page.page_name = _new_ident[0], _new_ident[1]
         page.text = str(np_.get('text') or '')
         page.annotations = json.dumps(np_.get('annotations') or [], ensure_ascii=False)
         page.screenshot = str(np_.get('screenshot') or '')
@@ -6339,19 +6708,34 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
         page.error_message = ''
         page.recognition_note = ''
         page.work_log = (page.work_log or '') + (
-            f'[{now}] 已按新原型替换本画布内容（比对依据 {it.get("basis")}），'
-            f'旧结构化/澄清/用例产物保留但已过期，请重跑结构化及后续步骤\n')
-        # 画布级产物（page_summary / page_clarification / 测试点 / 用例）保留：
-        # 澄清结论可能是人工填的，自动清空会丢用户成果；由用户重跑时覆盖。
+            f'[{now}] 已按新原型替换本画布内容（比对依据 {it.get("basis")}）'
+            + (f'；名称/页码由 P{_old_ident[0]} {_old_ident[1] or "未命名"} '
+               f'更新为 P{_new_ident[0]} {_new_ident[1] or "未命名"}'
+               f'（内容相似度 {it.get("content_sim")}，判定为同一画布）' if _renamed else '')
+            + '；本画布旧的结构化摘要/澄清/测试点/用例/冒烟/AI原始快照已清空，'
+              '请重跑结构化及后续步骤（其余画布不受影响）\n')
+        # 2026-12-03 与「删除画布」对齐：替换后本画布只应反映**新内容**。
+        # 旧派生产物若保留，会被后续阶段当成「已完成的输入」直接复用
+        # （如 phase2 用旧 page_testpoints_json 出例），等于替换没生效。
+        # page_clarification 也一起清：它是针对旧内容的审查结论，留着会把旧行为
+        # 重新注入 phase1 prompt；人工填写的 resolution 需在重跑阶段2 后重新确认。
+        page.page_summary = ''
+        page.page_clarification = ''
+        page.page_testpoints_json = ''
+        page.page_testcases_json = ''
+        page.page_smoke_json = ''
+        page.page_ai_testcases_json = ''
         page.save(update_fields=[
             'text', 'annotations', 'screenshot', 'screenshot_segments',
             'current_stage', 'stage_status', 'rerun_stages', 'error_message',
             'recognition_note', 'work_log',
-        ])
+            'page_summary', 'page_clarification', 'page_testpoints_json',
+            'page_testcases_json', 'page_smoke_json', 'page_ai_testcases_json',
+        ] + (['page_no', 'page_name'] if _renamed else []))
         updated.append(pid)
 
     # 精确替换 extracted_json.pages[] 里对应条目（按 (page_no, page_name) 二元组，
-    # 同名画布不会互相覆盖）；fused_requirements / urls 原样保留。
+    # 同名画布不会互相覆盖）；fused_requirements 由下方按名字摘除，urls 原样保留。
     #
     # ⚠️ 2026-12-02 修复：这里以前直接 ``cmp_slim_page(np_)`` 整条覆盖，把**新原型**
     # 的 page_no / page_name 也写了进来。产品给画布改名或重排页码后，
@@ -6381,28 +6765,113 @@ def apply_replacements_for_proto(proto, compare_payload, page_ids, mapping=None,
         else:
             pages_list[idx] = entry
     data['pages'] = pages_list
+
+    # 改名传播必须在 fused/摘要清理**之前**：先把旧名改成新名，再按新名清理。
+    # 否则摘要段头与 fused.source_pages 里还留着旧名，下次比对又判成「删除 + 新增」。
+    replace_names = {(getattr(p, 'page_name', '') or '').strip() for p in page_by_id.values()}
+    summary_src = getattr(proto, 'requirement_summary', '')
+    split_src = getattr(proto, 'module_split', '')
+    dedup_src = getattr(proto, 'dedup_audit_json', '')
+    rename_counts = {'pages': 0, 'sub_pages': 0, 'fused': 0, 'summary': 0, 'dedup': 0}
+    rename_skipped = []
+    if renames:
+        summary_src, split_src, dedup_src, rename_counts, rename_skipped = \
+            rename_page_references(proto, data, renames, occupied_names)
+
+    # 与「删除画布」同口径（2026-12-03）：这些画布的旧融合需求必须摘掉。
+    # 否则重跑结构化时 `_source_text` / `_match_page_text_for_module` 仍**优先读旧
+    # fused_requirements**，新原文根本进不了 prompt —— 替换等于白做。
+    # ⚠️ source_pages 只有名字，同名画布无法区分，这里按名字摘（与比对阶段的告警一致）。
+    fused_stripped = fused_dropped = 0
+    if isinstance(data.get('fused_requirements'), list):
+        data['fused_requirements'], fused_stripped, fused_dropped = \
+            purge_fused_requirements_for_pages(data, replace_names)
+
+    # A 层：需求摘要里这些画布的旧段、去重审计里这些画布的旧条目
+    summary_new, summary_removed = purge_page_sections_from_summary(
+        summary_src, replace_names)
+    audit_new, audit_removed = purge_pages_from_dedup_audit(dedup_src, replace_names)
+
+    # B 层：从任务级聚合里扣除这些画布的旧贡献（新产物由重跑生成）
+    agg_new, agg_counts = purge_page_contributions_from_aggregates(proto, removed_contrib)
+
+    # 澄清：只丢掉「只由这些画布提出」的旧项；其它画布也提出的保留
+    surviving_clarify = []
+    for _p in proto.pages.all():
+        surviving_clarify.extend(_as_json_list(getattr(_p, 'page_clarification', '')))
+    clar_new, clar_removed = purge_page_clarifications_from_log(
+        getattr(proto, 'clarification_log', ''),
+        removed_contrib.get('clarify'), surviving_clarify)
+
     meta = data.get('generation_meta') or {}
     meta['last_compare_replace_at'] = now
     meta['last_compare_replace_pages'] = [
         f'P{it.get("page_no")} {it.get("page_name")}' for _p, it, _n in plan]
+    meta['last_compare_replace_cleanup'] = {
+        'fused_dropped': fused_dropped, 'fused_stripped': fused_stripped,
+        'summary_sections': summary_removed, 'dedup_audit': audit_removed,
+        'clarifications': clar_removed, 'aggregate': agg_counts,
+        'renames': rename_counts,
+    }
     data['generation_meta'] = meta
 
+    rename_note = ''
+    if renames:
+        _bits = []
+        for _on, _nn, _ono, _nno in renames:
+            if _on != _nn:
+                _bits.append(f'{_on or "未命名"}→{_nn or "未命名"}')
+            else:
+                _bits.append(f'P{_ono}→P{_nno}')
+        rename_note = '改名/挪页传播：' + '、'.join(_bits) + '；'
     log_line = (f'[{now}] 画布局部替换完成：已替换 {len(updated)} 张画布'
-                f'（{"、".join(meta["last_compare_replace_pages"])}）；'
-                f'补 OCR {ocr_count} 次；其余画布与任务级全局产物未改动。'
-                f'请重跑这些画布的结构化及后续步骤。\n')
+                f'（{"、".join(meta["last_compare_replace_pages"])}）；补 OCR {ocr_count} 次；'
+                f'{rename_note}'
+                f'已清本画布旧派生产物（摘要/澄清/测试点/用例/冒烟/AI原始），'
+                f'摘旧融合需求 {fused_dropped} 条、需求摘要 {summary_removed} 段、'
+                f'聚合旧条目 {sum(agg_counts.values())} 条、澄清 {clar_removed} 条；'
+                f'其余画布未改动。请重跑这些画布的结构化及后续步骤。\n')
     proto.extracted_json = json.dumps(data, ensure_ascii=False)
     proto.work_log = (proto.work_log or '') + log_line
-    # ⚠️ 只更新这两个字段：status / current_stage / requirement_summary /
-    # clarification_log / testcases_json / smoke_json / stage_confirmations 一律不动。
-    proto.save(update_fields=['extracted_json', 'work_log'])
+    update_fields = ['extracted_json', 'work_log']
+    if summary_removed or rename_counts.get('summary'):
+        proto.requirement_summary = summary_new
+        update_fields.append('requirement_summary')
+    if rename_counts.get('sub_pages'):
+        proto.module_split = split_src
+        update_fields.append('module_split')
+    if audit_removed or rename_counts.get('dedup'):
+        proto.dedup_audit_json = audit_new
+        update_fields.append('dedup_audit_json')
+    if clar_removed:
+        proto.clarification_log = clar_new
+        update_fields.append('clarification_log')
+    for field, value in agg_new.items():
+        setattr(proto, field, value)
+        update_fields.append(field)
+    # ⚠️ status / current_stage / stage_confirmations 一律不动：
+    # 批准是否失效交给 case_generation_fingerprint 自然判定。
+    proto.save(update_fields=update_fields)
 
     msg = (f'已替换 {len(updated)} 张画布，补 OCR {ocr_count} 次；'
-           f'其余画布与任务级全局产物未改动。请重跑这些画布的结构化及后续步骤。')
+           + (f'{rename_note}' if rename_note else '')
+           + '本画布旧派生产物（摘要/澄清/测试点/用例/冒烟）已清空，'
+             '旧融合需求/摘要段落/聚合条目已同步摘除，其余画布未受影响。'
+             '请重跑这些画布的结构化及后续步骤。')
+    if rename_skipped:
+        msg += ' 改名未传播：' + '；'.join(rename_skipped)
     if skipped:
         msg += ' 跳过：' + '；'.join(skipped)
     return {'updated': len(updated), 'page_ids': updated,
-            'ocr_count': ocr_count, 'skipped': skipped, 'message': msg}
+            'ocr_count': ocr_count, 'skipped': skipped,
+            'renames': [{'old_name': r[0], 'new_name': r[1],
+                         'old_page_no': r[2], 'new_page_no': r[3]} for r in renames],
+            'rename_skipped': rename_skipped,
+            'purged_fused_dropped': fused_dropped,
+            'purged_summary_sections': summary_removed,
+            'purged_clarifications': clar_removed,
+            'purged_aggregate': agg_counts,
+            'message': msg}
 
 
 # ============================================================================
@@ -6424,14 +6893,457 @@ def purge_pages_from_extracted_json(data, page_keys):
     return kept, len(pages_list) - len(kept)
 
 
-def delete_pages_for_proto(proto, page_ids):
-    """按 id 精确删除画布行，并同步清洗 extracted_json.pages 对应条目。
+def purge_fused_requirements_for_pages(data, gone_names):
+    """把已删画布从 fused_requirements 的 source_pages 里摘掉（2026-12-03）。
 
-    - 只删指定的 ModaoPage 行（连同其画布级逐页产物）与 extracted_json 条目；
-    - fused_requirements / urls / 任务级全局产物（requirement_summary /
-      clarification_log / testcases_json / smoke_json / stage_confirmations 等）
-      一律不动 —— 冒烟清单里若仍引用被删画布，由用户自行决定是否重新生成；
-    - 零迁移：不新增模型字段，只写 extracted_json 与 work_log。
+    「删除画布」= 该画布的需求**彻底消失**。fused_requirements 是阶段1结构化的
+    主输入（``_source_text`` / ``_match_page_text_for_module`` 优先读它），
+    只删 pages[] 条目而留下融合条目，模型仍会从「本画布无来源条目 → 退回全模块」
+    的兜底路径把已删画布的需求重新喂进 prompt。
+
+    规则：
+    - source_pages 含被删画布名 → 摘掉该名字；
+    - 摘完为空 → 整条删除（该需求只由已删画布支撑）；
+    - 仍有其它来源页 → 保留条目（跨页推导的需求仍属于存活画布）；
+    - source_pages 为空/缺失 → 无法归属（跨页推导/模型建议类），原样保留。
+
+    ``gone_names`` 必须由调用方剔除「仍有同名画布存活」的名字：
+    source_pages 只有名字、没有 page_no，同名画布删一张时按名字摘会误伤存活那张。
+
+    返回 (清洗后的列表, 摘名条数, 整条删除条数)。
+    """
+    gone = {str(n or '').strip() for n in (gone_names or []) if str(n or '').strip()}
+    fused = data.get('fused_requirements') or []
+    if not gone or not isinstance(fused, list):
+        return fused, 0, 0
+    kept, stripped, dropped = [], 0, 0
+    for item in fused:
+        if not isinstance(item, dict):
+            kept.append(item)
+            continue
+        src = item.get('source_pages')
+        if not isinstance(src, list) or not src:
+            kept.append(item)
+            continue
+        remain = [s for s in src if str(s or '').strip() not in gone]
+        if len(remain) == len(src):
+            kept.append(item)
+            continue
+        if not remain:
+            dropped += 1
+            continue
+        item = dict(item)
+        item['source_pages'] = remain
+        stripped += 1
+        kept.append(item)
+    return kept, stripped, dropped
+
+
+# ----------------------------------------------------------------------------
+# A 层清理：只清「能精确归属到某张画布」的聚合痕迹（2026-12-03）
+# ----------------------------------------------------------------------------
+# 背景：聚合产物没有画布级外键（用例/冒烟/PCI/风险只有 module），无法精确拆分；
+# 但下面 3 个字段带代码写入的画布标识，可以按名字精确删除，留着只会变成
+# 「看板上已没有这页，摘要/模块拆分里还写着它」的悬垂引用。
+_SUMMARY_PAGE_HEADER_RE = re.compile(r'^#\s*=+\s*画布[：:]\s*(?P<title>.+?)\s*=+\s*$')
+_SUMMARY_PAGE_NO_PREFIX_RE = re.compile(r'^第\s*\d+\s*页[\s　]*')
+
+
+def _norm_summary_page_title(title):
+    """段头里的画布标识归一：兼容 legacy 批处理的「第12页 教程说明」。"""
+    return _SUMMARY_PAGE_NO_PREFIX_RE.sub('', str(title or '').strip()).strip()
+
+
+def purge_page_sections_from_summary(text, gone_names):
+    """从 requirement_summary 里删掉属于被删画布的整段（YAML 多文档拼接视图）。
+
+    该字段由 ``_merge_page_summaries()`` 按画布拼成：
+    ``# ===== 画布：<page_name> =====\\n<page_summary>``，段间空行分隔。
+
+    ⚠️ 这里做**文本级按段删除**，不调用 ``_merge_page_summaries()`` 重算：
+    重算会按「所有有 page_summary 的画布」重建，把当前视图里被刻意排除的历史画布
+    （只选了部分画布重跑结构化时）重新拼回来。
+
+    gone_names 已由调用方剔除「仍有同名画布存活」的名字（段头只有名字没有 page_no）。
+    返回 (新文本, 删除段数)；没有可识别的画布段头时原样返回。
+    """
+    gone = {str(n or '').strip() for n in (gone_names or []) if str(n or '').strip()}
+    src = text or ''
+    if not gone or not src.strip():
+        return src, 0
+
+    chunks = []          # [(是否画布段, 归一化画布名, [行...])]
+    cur_title = None
+    cur_lines = []
+    seen_header = False
+    for line in src.splitlines():
+        m = _SUMMARY_PAGE_HEADER_RE.match(line)
+        if not m:
+            cur_lines.append(line)
+            continue
+        if seen_header:
+            chunks.append((True, cur_title, cur_lines))
+        elif [x for x in cur_lines if x.strip()]:
+            chunks.append((False, None, cur_lines))   # 首段头之前的引言原样保留
+        else:
+            cur_lines = []
+        seen_header = True
+        cur_title = _norm_summary_page_title(m.group('title'))
+        cur_lines = [line]
+    if not seen_header:
+        return src, 0                                  # 不是按画布拼的视图，一律不动
+    chunks.append((True, cur_title, cur_lines))
+
+    kept, removed = [], 0
+    for is_page, title, lines in chunks:
+        if is_page and title in gone:
+            removed += 1
+            continue
+        block = '\n'.join(lines).strip('\n')
+        if block.strip():
+            kept.append(block)
+    if not removed:
+        return src, 0
+    return '\n\n'.join(kept), removed
+
+
+def purge_pages_from_module_split(text, gone_names):
+    """从 module_split(YAML) 的 ``modules[].sub_pages`` 里摘掉被删画布名。
+
+    只动 ``sub_pages``（画布名清单），其余键与顺序原样回写；**sub_pages 被摘空的模块整条删除**
+    —— 模块已没有任何存活画布，留着它会让后续「3.1 模块拆分/测试点生成」围绕一个
+    不存在的模块产出一批空气测试点（这正是「删了画布后续产物还出现它」的主要来源）。
+
+    YAML 解析/回写失败时**原样返回** —— 模块拆分是阶段3 的输入，
+    宁可留一个悬垂名字，也不能把它写坏。
+    返回 (新文本, 摘除项数, 被清空的模块名列表)。
+    """
+    gone = {str(n or '').strip() for n in (gone_names or []) if str(n or '').strip()}
+    src = text or ''
+    if not gone or not src.strip():
+        return src, 0, []
+    try:
+        import yaml
+        data = yaml.safe_load(src)
+    except Exception:  # noqa: BLE001
+        return src, 0, []
+    if not isinstance(data, dict) or not isinstance(data.get('modules'), list):
+        return src, 0, []
+    removed, emptied, kept_modules = 0, [], []
+    for mod in data['modules']:
+        if not isinstance(mod, dict):
+            kept_modules.append(mod)
+            continue
+        subs = mod.get('sub_pages')
+        if not isinstance(subs, list) or not subs:
+            kept_modules.append(mod)     # 本来就没有画布清单的模块不动
+            continue
+        remain = [s for s in subs if str(s or '').strip() not in gone]
+        if len(remain) == len(subs):
+            kept_modules.append(mod)
+            continue
+        removed += len(subs) - len(remain)
+        if not remain:
+            emptied.append(str(mod.get('name') or '').strip())
+            continue                     # 模块已无存活画布 → 整条删除
+        mod['sub_pages'] = remain
+        kept_modules.append(mod)
+    if not removed:
+        return src, 0, []
+    data['modules'] = kept_modules
+    try:
+        import yaml
+        return (yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120),
+                removed, [m for m in emptied if m])
+    except Exception:  # noqa: BLE001
+        return src, 0, []
+
+
+def purge_module_entries(text, module_names):
+    """从 ``[{'module': ..., 'data': ...}]`` 结构的产物里删掉指定模块的条目。
+
+    用于 ``pci_json`` / ``risks_json``：它们只有 module 级归属，画布级拆不开；
+    但「该模块已无任何存活画布」时整条删掉是安全且必要的 —— 否则全局用例生成
+    仍会把该模块的待确认问题/风险处置结论注入 prompt（``_build_confirmed_context``）。
+    返回 (新文本, 删除条数)；结构不符或 JSON 非法时原样返回。
+    """
+    names = {str(n or '').strip() for n in (module_names or []) if str(n or '').strip()}
+    src = text or ''
+    if not names or not src.strip():
+        return src, 0
+    items = _as_json_list(src)
+    if not items:
+        return src, 0
+    kept = [it for it in items
+            if not (isinstance(it, dict) and str(it.get('module') or '').strip() in names)]
+    removed = len(items) - len(kept)
+    if not removed:
+        return src, 0
+    return json.dumps(kept, ensure_ascii=False), removed
+
+
+def purge_page_clarifications_from_log(raw_log, removed_items, surviving_items):
+    """从任务级 ``clarification_log`` 里扣掉「只由被删画布提出」的澄清项。
+
+    ``clarification_log`` 是各画布 ``page_clarification`` 按 (location, issue) 去重后的并集
+    （``_merge_page_clarification``），所以不能简单地「按被删项全删」：
+      - 只由被删画布提出 → 删除；
+      - 同时被存活画布提出 → **保留**（存活画布仍然需要它）；
+      - 人工在任务级直接新增的条目（不在 removed_items 里）→ 自动保留。
+    返回 (新文本, 删除条数)。
+    """
+    def _key(it):
+        if not isinstance(it, dict):
+            return None
+        k = (str(it.get('location') or '').strip(),
+             str(it.get('issue') or it.get('suggested_question') or '').strip())
+        return None if k == ('', '') else k
+
+    items = _as_json_list(raw_log)
+    if not items:
+        return raw_log or '', 0
+    removed_keys = {k for k in (_key(x) for x in (removed_items or [])) if k}
+    survive_keys = {k for k in (_key(x) for x in (surviving_items or [])) if k}
+    drop_keys = removed_keys - survive_keys
+    if not drop_keys:
+        return raw_log or '', 0
+    kept = [x for x in items if not (isinstance(x, dict) and _key(x) in drop_keys)]
+    removed = len(items) - len(kept)
+    if not removed:
+        return raw_log or '', 0
+    return json.dumps(kept, ensure_ascii=False, indent=2), removed
+
+
+def purge_pages_from_dedup_audit(text, gone_names):
+    """从 dedup_audit_json 里删掉 ``page == 被删画布`` 的审计条目。
+
+    只有「仅画布模式」的条目带 ``page``；模块级 / 任务级条目没有该键，原样保留。
+    返回 (新文本, 删除条数)；JSON 非法时原样返回。
+    """
+    gone = {str(n or '').strip() for n in (gone_names or []) if str(n or '').strip()}
+    src = text or ''
+    if not gone or not src.strip():
+        return src, 0
+    try:
+        data = json.loads(src)
+    except Exception:  # noqa: BLE001
+        return src, 0
+    if not isinstance(data, list):
+        return src, 0
+    kept = [it for it in data
+            if not (isinstance(it, dict) and str(it.get('page') or '').strip() in gone)]
+    removed = len(data) - len(kept)
+    if not removed:
+        return src, 0
+    return json.dumps(kept, ensure_ascii=False), removed
+
+
+def _as_json_list(raw):
+    try:
+        v = json.loads(raw or '[]')
+    except Exception:  # noqa: BLE001
+        return []
+    return v if isinstance(v, list) else []
+
+
+def _as_json_dict(raw):
+    try:
+        v = json.loads(raw or '{}')
+    except Exception:  # noqa: BLE001
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def _case_identity(c):
+    """用例身份键：与 ``merge_approved._case_dedup_key`` 同口径（先展开 {testcase:{...}}）。"""
+    if not isinstance(c, dict):
+        return None
+    inner = c.get('testcase', c)
+    inner = inner if isinstance(inner, dict) else c
+    title = str(inner.get('title') or '').strip()
+    module = str(c.get('module') or inner.get('module') or '').strip()
+    if not title and not module:
+        return None
+    return (title, module)
+
+
+def _testpoint_identity(tp):
+    if not isinstance(tp, dict):
+        return None
+    tid = tp.get('id')
+    if tid not in (None, ''):
+        return ('id', str(tid))
+    title = str(tp.get('title') or '').strip()
+    if not title:
+        return None
+    return ('title', title, str(tp.get('module') or '').strip())
+
+
+def _smoke_identity(s):
+    if not isinstance(s, dict):
+        return None
+    sid = s.get('id')
+    if sid not in (None, ''):
+        return ('id', str(sid))
+    title = str(s.get('title') or '').strip()
+    if not title:
+        return None
+    return ('title', title, str(s.get('module') or '').strip())
+
+
+def subtract_aggregate_items(target_items, removed_items, identity_fn):
+    """按**多重集**从聚合列表里扣除「被删画布贡献的条目」。
+
+    任务级聚合都是各画布产物的拼接/并集（``_merge_page_testpoints`` /
+    ``_merge_page_testcases`` / ``ai_testcases`` 的拼接、``merge_approved`` 的并集），
+    所以「删画布」应当**扣掉该画布贡献的那部分**，而不是整份清空 ——
+    整份清空会连其它画布、以及人工直接编辑聚合字段新增的条目一起丢掉。
+
+    同键只扣一次（budget 计数）：两张画布产出同名同模块用例时，
+    只扣掉属于被删画布的那一份，存活画布的那份保留。
+    返回 (新列表, 扣除条数)。
+    """
+    items = target_items if isinstance(target_items, list) else []
+    budget = {}
+    for it in (removed_items or []):
+        k = identity_fn(it)
+        if k is not None:
+            budget[k] = budget.get(k, 0) + 1
+    if not budget:
+        return items, 0
+    kept, removed = [], 0
+    for it in items:
+        k = identity_fn(it)
+        if k is not None and budget.get(k):
+            budget[k] -= 1
+            removed += 1
+            continue
+        kept.append(it)
+    return kept, removed
+
+
+def snapshot_page_contributions(pages):
+    """删行**之前**快照这些画布对任务级聚合的贡献（删完就查不到行内产物了）。"""
+    snap = {'testpoints': [], 'cases': [], 'ai_cases': [], 'smoke': [],
+            'approved_cases': [], 'approved_smoke': [], 'clarify': []}
+    for p in pages or []:
+        snap['clarify'].extend(_as_json_list(getattr(p, 'page_clarification', '')))
+        snap['testpoints'].extend(_as_json_list(getattr(p, 'page_testpoints_json', '')))
+        cases = _as_json_list(getattr(p, 'page_testcases_json', ''))
+        snap['cases'].extend(cases)
+        snap['ai_cases'].extend(_as_json_list(getattr(p, 'page_ai_testcases_json', '')))
+        smoke = _as_json_dict(getattr(p, 'page_smoke_json', '')).get('smoke_testcases')
+        smoke = smoke if isinstance(smoke, list) else []
+        snap['smoke'].extend(smoke)
+        if getattr(p, 'page_approved', False):
+            snap['approved_cases'].extend(cases)
+            snap['approved_smoke'].extend(smoke)
+    return snap
+
+
+def purge_page_contributions_from_aggregates(proto, removed_contrib):
+    """B 层：把被删画布的贡献从任务级聚合里扣除（2026-12-03）。
+
+    覆盖字段与来源：
+      final_testpoints_json ← 各 page_testpoints_json
+      testcases_json        ← 各 page_testcases_json
+      smoke_json            ← 各 page_smoke_json.smoke_testcases
+      ai_testcases_json     ← 各 page_ai_testcases_json
+      merged_testcases_json / merged_smoke_json ← 仅 page_approved=True 的画布
+      （``_manual`` 人工补充条目没有对应画布，扣不到，自然保留）
+
+    ⚠️ 不用「按 pages 重建」：``testcases_json / smoke_json`` 允许人工直接编辑
+    （``modao_views.EDITABLE_FIELDS``），重建会把人工新增条目冲掉；扣减法只减不增。
+
+    用例/测试点真变了时，顺带把 ``excel_path`` 与 ``quality_report_json`` 置空 ——
+    它们是由旧用例算出来的，留着会让人下载到含已删画布的报表。
+
+    返回 (只含真正变化字段的 dict, 各字段扣除条数)。
+    """
+    out, counts = {}, {'testpoints': 0, 'testcases': 0, 'smoke': 0,
+                       'ai_testcases': 0, 'merged_testcases': 0, 'merged_smoke': 0}
+
+    new, n = subtract_aggregate_items(
+        _as_json_list(getattr(proto, 'final_testpoints_json', '')),
+        removed_contrib.get('testpoints'), _testpoint_identity)
+    if n:
+        out['final_testpoints_json'] = json.dumps(new, ensure_ascii=False)
+        counts['testpoints'] = n
+
+    new, n = subtract_aggregate_items(
+        _as_json_list(getattr(proto, 'testcases_json', '')),
+        removed_contrib.get('cases'), _case_identity)
+    if n:
+        out['testcases_json'] = json.dumps(new, ensure_ascii=False)
+        counts['testcases'] = n
+
+    new, n = subtract_aggregate_items(
+        _as_json_list(getattr(proto, 'ai_testcases_json', '')),
+        removed_contrib.get('ai_cases'), _case_identity)
+    if n:
+        out['ai_testcases_json'] = json.dumps(new, ensure_ascii=False)
+        counts['ai_testcases'] = n
+
+    sj = _as_json_dict(getattr(proto, 'smoke_json', ''))
+    if isinstance(sj.get('smoke_testcases'), list):
+        new, n = subtract_aggregate_items(
+            sj['smoke_testcases'], removed_contrib.get('smoke'), _smoke_identity)
+        if n:
+            counts['smoke'] = n
+            if new:
+                sj['smoke_testcases'] = new
+                out['smoke_json'] = json.dumps(sj, ensure_ascii=False)
+            else:
+                # 冒烟只剩被删画布的贡献 → 整份置空。历史实现「非空才覆盖」会让它永久残留。
+                out['smoke_json'] = ''
+
+    new, n = subtract_aggregate_items(
+        _as_json_list(getattr(proto, 'merged_testcases_json', '')),
+        removed_contrib.get('approved_cases'), _case_identity)
+    if n:
+        out['merged_testcases_json'] = json.dumps(new, ensure_ascii=False)
+        counts['merged_testcases'] = n
+
+    ms = _as_json_dict(getattr(proto, 'merged_smoke_json', ''))
+    if isinstance(ms.get('smoke_testcases'), list):
+        new, n = subtract_aggregate_items(
+            ms['smoke_testcases'], removed_contrib.get('approved_smoke'), _smoke_identity)
+        if n:
+            counts['merged_smoke'] = n
+            if new:
+                ms['smoke_testcases'] = new
+                out['merged_smoke_json'] = json.dumps(ms, ensure_ascii=False)
+            else:
+                out['merged_smoke_json'] = ''
+
+    if counts['testpoints'] or counts['testcases'] or counts['smoke']:
+        if getattr(proto, 'excel_path', '') or '':
+            out['excel_path'] = ''
+        if getattr(proto, 'quality_report_json', '') or '':
+            out['quality_report_json'] = ''
+    return out, counts
+
+
+def delete_pages_for_proto(proto, page_ids):
+    """按 id 精确删除画布行，并同步清洗 extracted_json（pages + fused_requirements）。
+
+    - 删指定的 ModaoPage 行（连同其画布级逐页产物）；
+    - 删 extracted_json.pages 对应条目；
+    - 摘掉 fused_requirements 中由该画布支撑的需求（详见
+      ``purge_fused_requirements_for_pages``），保证「删了画布 = 该画布需求彻底消失」，
+      不会再被「退回全模块条目」的兜底路径回灌进 prompt；
+    - A 层聚合清理（只清能精确归属到这张画布的痕迹，2026-12-03）：
+      ``requirement_summary`` 对应画布段、``module_split.modules[].sub_pages`` 里的
+      画布名、``dedup_audit_json`` 里 ``page == 该画布`` 的条目；
+    - B 层聚合扣减（2026-12-03）：``final_testpoints_json`` / ``testcases_json`` /
+      ``smoke_json`` / ``ai_testcases_json`` / ``merged_testcases_json`` /
+      ``merged_smoke_json`` 按「扣除该画布贡献」处理（详见
+      ``purge_page_contributions_from_aggregates``），用例真变了同时置空
+      ``excel_path`` 与 ``quality_report_json``；``_manual`` 人工补充条目保留；
+    - 保留不动：``clarification_log``（含人工 resolution）、``pci_json`` / ``risks_json``
+      （模块级、无画布来源可扣）、``stage_confirmations``（批准记录，由 fingerprint
+      自然失效）、``urls``；
+    - 零迁移：不新增模型字段，只写上述字段与 work_log。
     """
     try:
         wanted = [int(x) for x in (page_ids or [])]
@@ -6446,15 +7358,46 @@ def delete_pages_for_proto(proto, page_ids):
     keys = [(int(p.page_no or 0), (p.page_name or '').strip()) for p in rows]
     labels = [f'P{no} {name or "未命名画布"}' for no, name in keys]
 
+    # 同名画布护栏：source_pages 只有名字没有 page_no，删一张时若还有同名画布存活，
+    # 不能按名字摘（否则会把存活画布的需求一起删掉）。
+    wanted_ids = {p.id for p in rows}
+    surviving_names = {
+        (p.page_name or '').strip()
+        for p in proto.pages.all()
+        if p.id not in wanted_ids
+    }
+    gone_names = {(p.page_name or '').strip() for p in rows} - surviving_names
+
+    # 贡献快照必须在删行之前取：行内产物随行删除后读不到了
+    removed_contrib = snapshot_page_contributions(rows)
+
+    # A 层：只清能精确归属到这张画布的聚合痕迹（模块级/无法归属的产物见函数文档说明）
+    summary_new, summary_removed = purge_page_sections_from_summary(
+        getattr(proto, 'requirement_summary', ''), gone_names)
+    split_new, split_removed, emptied_modules = purge_pages_from_module_split(
+        getattr(proto, 'module_split', ''), gone_names)
+    pci_new, pci_removed = purge_module_entries(getattr(proto, 'pci_json', ''), emptied_modules)
+    risk_new, risk_removed = purge_module_entries(getattr(proto, 'risks_json', ''), emptied_modules)
+    audit_new, audit_removed = purge_pages_from_dedup_audit(
+        getattr(proto, 'dedup_audit_json', ''), gone_names)
+
     try:
         data = json.loads(proto.extracted_json or '{}')
     except Exception:  # noqa: BLE001
         data = {}
     kept, purged = purge_pages_from_extracted_json(data, keys)
     data['pages'] = kept
+    fused_stripped = fused_dropped = 0
+    if isinstance(data.get('fused_requirements'), list):
+        data['fused_requirements'], fused_stripped, fused_dropped = \
+            purge_fused_requirements_for_pages(data, gone_names)
     meta = data.get('generation_meta') or {}
     meta['last_page_delete_at'] = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S')
     meta['last_page_delete_labels'] = labels
+    meta['last_page_delete_fused'] = {
+        'dropped': fused_dropped, 'stripped': fused_stripped,
+        'gone_names': sorted(gone_names),
+    }
     data['generation_meta'] = meta
 
     deleted_ids = []
@@ -6462,19 +7405,103 @@ def delete_pages_for_proto(proto, page_ids):
         deleted_ids.append(p.id)
         p.delete()
 
+    # B 层：从任务级聚合里扣除这些画布的贡献（行内产物已随行删除，用之前的快照）
+    agg_new, agg_counts = purge_page_contributions_from_aggregates(proto, removed_contrib)
+
+    # 澄清：任务级 clarification_log 是各画布 page_clarification 的去重并集，
+    # 只由被删画布提出的项要删；同时被存活画布提出的必须留（存活画布仍需它）。
+    surviving_clarify = []
+    for _p in proto.pages.all():
+        surviving_clarify.extend(_as_json_list(getattr(_p, 'page_clarification', '')))
+    clar_new, clar_removed = purge_page_clarifications_from_log(
+        getattr(proto, 'clarification_log', ''),
+        removed_contrib.get('clarify'), surviving_clarify)
+
+    fused_note = ''
+    if fused_dropped or fused_stripped:
+        fused_note = (f'清理结构化需求 {fused_dropped} 条'
+                      + (f'，另 {fused_stripped} 条去掉被删画布来源' if fused_stripped else '')
+                      + '；')
+    agg_bits = []
+    if summary_removed:
+        agg_bits.append(f'需求摘要 {summary_removed} 段')
+    if split_removed:
+        agg_bits.append(f'模块拆分 sub_pages {split_removed} 项')
+    if emptied_modules:
+        agg_bits.append(f'空模块 {len(emptied_modules)} 个')
+    if audit_removed:
+        agg_bits.append(f'去重审计 {audit_removed} 条')
+    if clar_removed:
+        agg_bits.append(f'澄清 {clar_removed} 条')
+    if pci_removed or risk_removed:
+        agg_bits.append(f'PCI/风险 {pci_removed + risk_removed} 条')
+    agg_note = (f'清理聚合痕迹 {"、".join(agg_bits)}；' if agg_bits else '')
+
+    prod_bits = []
+    if agg_counts['testpoints']:
+        prod_bits.append(f'测试点 {agg_counts["testpoints"]} 条')
+    if agg_counts['testcases']:
+        prod_bits.append(f'用例 {agg_counts["testcases"]} 条')
+    if agg_counts['smoke']:
+        prod_bits.append(f'冒烟 {agg_counts["smoke"]} 条')
+    if agg_counts['ai_testcases']:
+        prod_bits.append(f'AI原始用例 {agg_counts["ai_testcases"]} 条')
+    if agg_counts['merged_testcases'] or agg_counts['merged_smoke']:
+        prod_bits.append(
+            f'已采纳汇总 {agg_counts["merged_testcases"] + agg_counts["merged_smoke"]} 条')
+    prod_note = (f'扣除任务级产物 {"、".join(prod_bits)}；' if prod_bits else '')
+
     log_line = (f'[{meta["last_page_delete_at"]}] 按 id 删除 {len(deleted_ids)} 张画布'
                 f'（{"、".join(labels)}）；同步清理 extracted_json.pages {purged} 条；'
-                f'其余画布与任务级全局产物未改动。\n')
+                f'{fused_note}{agg_note}{prod_note}'
+                f'其余画布产物未改动。\n')
     proto.extracted_json = json.dumps(data, ensure_ascii=False)
     proto.work_log = (proto.work_log or '') + log_line
-    proto.save(update_fields=['extracted_json', 'work_log'])
+    update_fields = ['extracted_json', 'work_log']
+    if summary_removed:
+        proto.requirement_summary = summary_new
+        update_fields.append('requirement_summary')
+    if split_removed:
+        proto.module_split = split_new
+        update_fields.append('module_split')
+    if audit_removed:
+        proto.dedup_audit_json = audit_new
+        update_fields.append('dedup_audit_json')
+    if clar_removed:
+        proto.clarification_log = clar_new
+        update_fields.append('clarification_log')
+    if pci_removed:
+        proto.pci_json = pci_new
+        update_fields.append('pci_json')
+    if risk_removed:
+        proto.risks_json = risk_new
+        update_fields.append('risks_json')
+    for field, value in agg_new.items():
+        setattr(proto, field, value)
+        update_fields.append(field)
+    proto.save(update_fields=update_fields)
 
     return {
         'deleted': len(deleted_ids),
         'page_ids': deleted_ids,
         'purged_entries': purged,
+        'purged_fused_dropped': fused_dropped,
+        'purged_fused_stripped': fused_stripped,
+        'purged_summary_sections': summary_removed,
+        'purged_module_sub_pages': split_removed,
+        'purged_empty_modules': emptied_modules,
+        'purged_dedup_audit': audit_removed,
+        'purged_clarifications': clar_removed,
+        'purged_pci': pci_removed,
+        'purged_risks': risk_removed,
+        'purged_aggregate': agg_counts,
         'labels': labels,
         'detail': (f'已删除 {len(deleted_ids)} 张画布（{"、".join(labels)}），'
-                   f'同步清理读取产物 {purged} 条；其余画布与任务级全局产物未改动。'),
+                   f'同步清理页面条目 {purged} 条'
+                   + (f'、结构化需求 {fused_dropped} 条' if fused_dropped else '')
+                   + (f'（另 {fused_stripped} 条去掉被删画布来源）' if fused_stripped else '')
+                   + (f'、聚合痕迹（{"、".join(agg_bits)}）' if agg_bits else '')
+                   + (f'、任务级产物（{"、".join(prod_bits)}）' if prod_bits else '')
+                   + '；其余画布产物未改动。'),
     }
 
