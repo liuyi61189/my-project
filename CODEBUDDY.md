@@ -31,7 +31,7 @@ TestHub 是一套前后端分离的智能测试管理与自动化执行平台，
 - 虽然安装了 Channels/Daphne 且存在 consumer，当前 `backend/asgi.py` 仅调用 `get_asgi_application()`，没有 `ProtocolTypeRouter` / WebSocket URLRouter；`CHANNEL_LAYERS` 当前还是 `InMemoryChannelLayer`。因此不能宣称跨进程 WebSocket 已完整启用。
 - 需求分析的实时流式输出主要通过 `StreamingHttpResponse` + SSE 实现，这是当前代码中已确认的能力。
 - 根目录 `apps/` 是主后端业务代码。`backend/apps/` 被 `.gitignore` 忽略，属于旧副本/本地产物，不要在那里开发或把它当作运行主线。
-- `Dockerfile.frontend` 直接复制预构建的 `frontend/dist`，本身不执行 `npm run build`；部署前需确保 dist 已正确构建。
+- `Dockerfile.frontend` 是**多阶段构建**：`node:20-alpine` builder 阶段内部执行 `npm ci` + `npm run build`，产物 `dist` 再 COPY 进 `nginx:alpine`；`.dockerignore` 排除了 `frontend/dist`。因此**宿主机不需要也不应该预跑 `npm run build`**（跑了也不进镜像），前端发布只需 `docker build -f Dockerfile.frontend`。
 
 ## 版本与环境提示
 
