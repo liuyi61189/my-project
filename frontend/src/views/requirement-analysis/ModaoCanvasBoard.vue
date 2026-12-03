@@ -16,9 +16,9 @@
         </el-button>
         <el-button size="small" type="danger" plain @click="deleteSelectedPages"
           :loading="deletingPages"
-          :disabled="deletingPages || compareBusy || smokeWaiting || !smokeScope.selectedCount"
-          :title="`删除勾选的 ${smokeScope.selectedCount} 张画布（不可逆；文件夹筛选只影响查看，不影响删除范围）`">
-          🗑 删除选中画布{{ smokeScope.label }}
+          :disabled="deletingPages || compareBusy || !compareTargetCount"
+          :title="`删除勾选的 ${compareTargetCount} 张画布（不可逆；文件夹筛选只影响查看，不影响删除范围）`">
+          🗑 删除选中画布{{ compareTargetCount ? ` (${compareTargetCount})` : '' }}
         </el-button>
         <el-button size="small" @click="loadDetail" :loading="loading">刷新</el-button>
       </div>
@@ -514,15 +514,16 @@ export default {
       const pageBusy = Array.isArray(this.pages) && this.pages.some(p => p && p.stage_status === 'extracting')
       return protoBusy || pageBusy
     },
-    // 比对目标 = 看板上勾选的画布（复用既有 p.selected，不依赖冒烟那套 smokeScope）
+    // 比对目标 = 看板上勾选的画布。与「删除选中画布」保持一致：用 this.pages 而不是
+    // filteredPages，否则文件夹筛选会把「已勾选但被筛掉」的画布漏掉，删/比对范围就不一致。
     compareTargetIds() {
-      return (this.filteredPages || []).filter(p => p && p.selected).map(p => p.id)
+      return (this.pages || []).filter(p => p && p.selected).map(p => p.id)
     },
     compareTargetCount() {
       return this.compareTargetIds.length
     },
     compareHint() {
-      if (!(this.filteredPages || []).length) return '尚未读取到画布，请先刷新'
+      if (!(this.pages || []).length) return '尚未读取到画布，请先刷新'
       if (!this.compareTargetCount) return '请先在「画布任务看板」勾选要比对的画布'
       return `将用当前需求链接重新读取并比对勾选的 ${this.compareTargetCount} 张画布（零模型调用、不写库），确认差异后才替换`
     },
