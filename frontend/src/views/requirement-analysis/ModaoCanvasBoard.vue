@@ -169,7 +169,13 @@
           </el-collapse>
 
           <div v-if="filteredSmoke.length" class="smoke-block">
-            <h4>冒烟用例</h4>
+            <h4>冒烟用例
+              <el-button size="small" type="success" plain style="margin-left: 12px"
+                :loading="exportingSmoke" @click="exportSmokeZentao"
+                title="导出为禅道可导入的 xlsx：整份冒烟压成 1 条用例，用例标题=文件名，步骤与预期按行一一对应">
+                📤 导出到禅道
+              </el-button>
+            </h4>
             <el-table :data="filteredSmoke" size="small" border stripe max-height="360">
               <el-table-column type="index" width="48" />
               <el-table-column prop="module" label="模块" width="160" />
@@ -401,6 +407,8 @@ export default {
       compareNewCount: 0,
       compareDbCount: 0,
       deletingPages: false,
+      // 导出到禅道（single 布局：整份冒烟压成 1 条用例，标题=文件名）
+      exportingSmoke: false,
     }
   },
   computed: {
@@ -574,6 +582,62 @@ export default {
       return ({
         screenshot_sha256: '截图哈希', text_fallback: '文本指纹(截图哈希缺失)', none: '不适用',
       })[v] || v || '-'
+    },
+    async exportSmokeZentao() {
+      // 直接从各画布的 page_smoke_json 取完整字段（列表 computed 只保留了标题/模块），
+      // 口径与后端「未传 cases 时」的兜底一致，避免导出空步骤。
+      const cases = []
+      for (const p of this.pages) {
+        if (this.caseFilter !== 'all' && p.id !== this.caseFilter) continue
+        const source = this.canvasLabel(p)
+        for (const tc of this.parseArr(p.page_smoke_json)) {
+          const inner = tc.testcase || tc
+          const title = inner.title || inner.name || inner.case_name || ''
+          if (!title) continue
+          cases.push({
+            sourceCanvas: source,
+            module: tc.module || inner.module || '',
+            title,
+            precondition: inner.precondition || tc.precondition || '',
+            stepsList: inner.steps || tc.test_steps || [],
+            expected: inner.pass_criteria || tc.pass_criteria || inner.expected || '',
+            priority: tc.priority || inner.priority || 'P0',
+          })
+        }
+      }
+      if (!cases.length) {
+        this.$message.warning('当前筛选范围内没有冒烟用例可导出')
+        return
+      }
+      const name = ((this.proto && this.proto.title) || '冒烟用例') + '_冒烟测试'
+      this.exportingSmoke = true
+      try {
+        const res = await request({
+          url: `${this.base()}/${this.protoId}/export-smoke-zentao/`,
+          method: 'post',
+          responseType: 'blob',
+          data: {
+            cases,
+            layout: 'single',   // 整份冒烟压成 1 条用例
+            case_title: name,   // 用例标题 = 文件名主名，保证两处一致
+            format: 'xlsx',
+          },
+        })
+        const blob = res instanceof Blob ? res : new Blob([res && res.data ? res.data : res])
+        const url = window.URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `${name}.xlsx`
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        window.URL.revokeObjectURL(url)
+        this.$message.success(`已把 ${cases.length} 条冒烟导出为 1 条禅道用例：${name}`)
+      } catch (e) {
+        this.$message.error('导出失败：' + (e.message || e))
+      } finally {
+        this.exportingSmoke = false
+      }
     },
     async startCompare() {
       const count = this.compareTargetCount
