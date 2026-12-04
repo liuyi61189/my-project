@@ -393,7 +393,7 @@
               <button class="qa-action-btn" @click="generateClarificationQuestions" :disabled="qaGenerating || !analyzeResult" title="AI 重新生成追问">
                 {{ qaGenerating ? '生成中...' : '🔄 重新生成' }}
               </button>
-              <button class="qa-action-btn primary" @click="addManualQuestion" title="手动添加问题">+ 新增提问</button>
+              <button class="qa-action-btn primary" data-guard="off" @click="addManualQuestion" title="手动添加问题">+ 新增提问</button>
             </div>
           </div>
 

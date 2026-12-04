@@ -258,7 +258,7 @@
 
 
               <div class="feedback-add-row">
-                <el-button size="small" @click="addFeedbackItem" type="success" plain>
+                <el-button size="small" data-guard="off" @click="addFeedbackItem" type="success" plain>
                   ＋ 添加确认项
                 </el-button>
               </div>

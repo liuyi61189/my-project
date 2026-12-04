@@ -688,7 +688,7 @@
         <!-- 合并测试点：卡片列表 -->
         <div v-else-if="editField === 'final_testpoints_json' && tpEditItems.length">
           <div class="tp-toolbar" style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
-            <el-button size="small" type="success" @click="addTpItem">➕ 新增测试点</el-button>
+            <el-button size="small" type="success" data-guard="off" @click="addTpItem">➕ 新增测试点</el-button>
             <span class="hint-text">共 {{ tpEditItems.length }} 条测试点</span>
           </div>
           <div v-for="(tp, i) in tpEditItems" :key="i" class="tp-card">

@@ -86,7 +86,7 @@
                                         {{ $t('appAutomation.common.delete') }}
                                     </el-button>
                                 </div>
-                                <el-button link size="small" @click="addSceneVariable">
+                                <el-button link size="small" data-guard="off" @click="addSceneVariable">
                                     + {{ $t('appAutomation.sceneBuilder.form.addVariable') }}
                                 </el-button>
                             </div>
@@ -592,7 +592,7 @@
                                         :value="item.type"
                                     />
                                 </el-select>
-                                <el-button size="small" @click="addEditStep">{{ $t('appAutomation.common.add') }}</el-button>
+                                <el-button size="small" data-guard="off" @click="addEditStep">{{ $t('appAutomation.common.add') }}</el-button>
                             </div>
                             <draggable
                                 v-model="editingCustomSteps"

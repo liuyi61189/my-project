@@ -267,13 +267,13 @@
               />
             </div>
 
-            <el-button size="small" style="width: 100%; margin-top: 8px" @click="appendStep">
+            <el-button size="small" style="width: 100%; margin-top: 8px" data-guard="off" @click="appendStep">
               + 添加步骤
             </el-button>
           </div>
           <div v-else class="gen-empty">
             <el-empty description="还没有步骤" :image-size="60" />
-            <el-button size="small" type="primary" plain @click="appendStep">+ 手工添加步骤</el-button>
+            <el-button size="small" type="primary" plain data-guard="off" @click="appendStep">+ 手工添加步骤</el-button>
           </div>
 
           <el-form label-width="100px" style="margin-top: 12px">

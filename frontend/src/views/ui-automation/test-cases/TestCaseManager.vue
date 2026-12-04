@@ -83,7 +83,7 @@
           <div class="detail-header">
             <h3>{{ selectedTestCase.name }}</h3>
             <div class="detail-actions">
-              <el-button size="small" @click="addStep">
+              <el-button size="small" data-guard="off" @click="addStep">
                 <el-icon><Plus /></el-icon>
                 添加步骤
               </el-button>

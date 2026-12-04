@@ -550,6 +550,7 @@
             <el-button
               size="small"
               :disabled="!suggestionsAppend.trim()"
+              data-guard="off"
               @click="appendSuggestion"
             >追加到建议</el-button>
           </div>
