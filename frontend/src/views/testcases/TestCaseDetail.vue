@@ -6,10 +6,10 @@
         <el-button @click="$router.back()">返回</el-button>
         <el-button-group v-if="neighborIds.length > 0" class="nav-group">
           <el-tooltip :content="hasPrev ? `上一个：${getNeighborTitle(currentIndex - 1)}` : '已是第一个'" placement="bottom">
-            <el-button :disabled="!hasPrev" @click="goToNeighbor(-1)">← 上一个</el-button>
+            <el-button :disabled="!hasPrev" data-guard="off" @click="goToNeighbor(-1)">← 上一个</el-button>
           </el-tooltip>
           <el-tooltip :content="hasNext ? `下一个：${getNeighborTitle(currentIndex + 1)}` : '已是最后一个'" placement="bottom">
-            <el-button :disabled="!hasNext" @click="goToNeighbor(1)">下一个 →</el-button>
+            <el-button :disabled="!hasNext" data-guard="off" @click="goToNeighbor(1)">下一个 →</el-button>
           </el-tooltip>
         </el-button-group>
         <span v-if="neighborIds.length > 0" class="nav-hint">{{ currentIndex + 1 }} / {{ neighborIds.length }}</span>

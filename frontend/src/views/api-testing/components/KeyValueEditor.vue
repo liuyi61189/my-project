@@ -76,7 +76,7 @@
     </div>
     
     <div class="footer">
-      <el-button size="small" @click="addRow">
+      <el-button size="small" data-guard="off" @click="addRow">
         <el-icon><Plus /></el-icon>
         添加行
       </el-button>

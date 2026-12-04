@@ -6,6 +6,7 @@ import * as ElementPlusIconsVue from '@element-plus/icons-vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import axios from 'axios'
 import { useUserStore } from '@/stores/user'
+import { installClickGuard } from '@/utils/clickGuard'
 
 import App from './App.vue'
 import router from './router'
@@ -17,6 +18,9 @@ axios.defaults.xsrfHeaderName = 'X-CSRFToken';
 axios.defaults.withCredentials = true;
 
 const app = createApp(App)
+
+// 全站按钮防重复点击：捕获阶段拦截同一元素 800ms 内的第二次点击（含 v-reclick-guard 指令）
+installClickGuard(app)
 
 app.use(createPinia())
 

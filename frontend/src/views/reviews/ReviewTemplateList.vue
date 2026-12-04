@@ -169,7 +169,7 @@
                 :icon="Delete"
               />
             </div>
-            <el-button type="primary" size="small" @click="addChecklistItem">
+            <el-button type="primary" size="small" data-guard="off" @click="addChecklistItem">
               <el-icon><Plus /></el-icon>
               添加检查项
             </el-button>

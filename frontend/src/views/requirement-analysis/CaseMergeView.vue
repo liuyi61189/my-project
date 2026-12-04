@@ -312,7 +312,7 @@
                 <el-button text size="small" type="danger" @click="removeStep(i)">✕</el-button>
               </div>
             </div>
-            <el-button size="small" plain class="add-step" @click="addStep">+ 添加步骤</el-button>
+            <el-button size="small" plain class="add-step" data-guard="off" @click="addStep">+ 添加步骤</el-button>
           </div>
         </el-form-item>
 

@@ -10,6 +10,62 @@ const api = axios.create({
   },
 })
 
+// ============================================================================
+// 同接口同参数在途去重（2026-12-04）
+// ============================================================================
+// 全局按钮防抖（utils/clickGuard.js）只能拦住 800ms 内的手抖连点；网络慢时用户会
+// 「点了没反应 → 隔两秒再点」，这一层兜住那种重复提交：同一个写操作还在途时，
+// 第二次调用直接复用第一次的 Promise，既不会多打一次后端，也不会多写一份数据，
+// 请求一落地（成功/失败/超时）就释放。
+// 只对写操作生效 —— GET 的列表刷新/状态轮询必须各自独立，合并会拿到陈旧结果。
+const DEDUPE_METHODS = new Set(['post', 'put', 'patch', 'delete'])
+const inFlightWrites = new Map()
+
+function dedupeKey(config) {
+  const method = String(config.method || 'get').toLowerCase()
+  if (!DEDUPE_METHODS.has(method)) return ''
+  // 调用方明确要求允许重复（如批量创建"同参数多条"）时放行
+  if (config.allowDuplicate) return ''
+  // 上传的 FormData 无法稳定序列化，且上传本身通常有进度条/loading，不参与去重
+  if (typeof FormData !== 'undefined' && config.data instanceof FormData) return ''
+  // 登录/刷新等鉴权链路不去重，避免与 token 刷新队列互相干扰
+  if (String(config.url || '').startsWith('/auth/')) return ''
+  let body = ''
+  try {
+    body = typeof config.data === 'string' ? config.data : JSON.stringify(config.data || '')
+  } catch (e) {
+    return ''
+  }
+  const params = config.params ? JSON.stringify(config.params) : ''
+  return `${method} ${config.url} ${params} ${body}`
+}
+
+function installWriteDedupe(instance) {
+  try {
+    const base = instance.defaults.adapter
+    const inner = typeof axios.getAdapter === 'function' ? axios.getAdapter(base) : base
+    if (typeof inner !== 'function') return
+    instance.defaults.adapter = (config) => {
+      const key = dedupeKey(config)
+      if (!key) return inner(config)
+      const pending = inFlightWrites.get(key)
+      if (pending) {
+        console.warn('[api] 已拦截一次重复提交（同一写请求仍在途）:', config.method, config.url)
+        return pending
+      }
+      const task = inner(config).finally(() => {
+        if (inFlightWrites.get(key) === task) inFlightWrites.delete(key)
+      })
+      inFlightWrites.set(key, task)
+      return task
+    }
+  } catch (e) {
+    console.warn('[api] 写请求去重未启用:', e)
+  }
+}
+
+installWriteDedupe(api)
+
 // 正在刷新的标志
 let isRefreshing = false
 // 等待刷新的请求队列

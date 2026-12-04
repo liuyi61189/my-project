@@ -234,7 +234,7 @@
               <el-tab-pane label="断言" name="assertions">
                 <div class="assertions-editor">
                   <div class="assertions-header">
-                    <el-button size="small" type="primary" @click="addAssertion">
+                    <el-button size="small" type="primary" data-guard="off" @click="addAssertion">
                       <el-icon><Plus /></el-icon>
                       添加断言
                     </el-button>

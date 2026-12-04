@@ -316,7 +316,7 @@
               </div>
 
               <div class="steps-toolbar">
-                <el-button size="small" type="primary" @click="addStep">+ 新增步骤</el-button>
+                <el-button size="small" type="primary" data-guard="off" @click="addStep">+ 新增步骤</el-button>
                 <el-button
                   size="small"
                   type="warning"
@@ -542,7 +542,7 @@
 
               <div class="steps-toolbar">
                 <el-button size="small" @click="loadNeutralExample">载入中性示例</el-button>
-                <el-button size="small" type="primary" @click="addStep">+ 新增步骤</el-button>
+                <el-button size="small" type="primary" data-guard="off" @click="addStep">+ 新增步骤</el-button>
                 <el-button size="small" type="success" plain @click="insertLaunchFirst">
                   + 插入「启动应用」
                 </el-button>

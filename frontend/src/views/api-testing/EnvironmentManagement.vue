@@ -145,7 +145,7 @@
             </div>
             
             <div class="variables-footer">
-              <el-button size="small" @click="addVariable">
+              <el-button size="small" data-guard="off" @click="addVariable">
                 <el-icon><Plus /></el-icon>
                 添加变量
               </el-button>
