@@ -10,13 +10,13 @@
         <el-button size="small" type="primary" plain @click="goToPipeline">📊 主流水线</el-button>
         <el-button size="small" type="success" plain @click="goToCaseMerge">🧪 用例集合</el-button>
         <el-button size="small" type="info" plain @click="startCompare"
-          :loading="compareBusy" :disabled="compareBusy || !compareTargetCount"
+          :loading="compareBusy" :disabled="compareLocked || !compareTargetCount"
           :title="compareHint">
           {{ compareBusy ? '⏳ 比对中…' : ('🔄 比对替换选中画布' + (compareTargetCount ? ` (${compareTargetCount})` : '')) }}
         </el-button>
         <el-button size="small" type="danger" plain @click="deleteSelectedPages"
           :loading="deletingPages"
-          :disabled="deletingPages || compareBusy || !compareTargetCount"
+          :disabled="deletingPages || compareLocked || !compareTargetCount"
           :title="`删除勾选的 ${compareTargetCount} 张画布（不可逆；文件夹筛选只影响查看，不影响删除范围）`">
           🗑 删除选中画布{{ compareTargetCount ? ` (${compareTargetCount})` : '' }}
         </el-button>
@@ -270,7 +270,10 @@
       width="1120px" top="5vh" :close-on-click-modal="false">
       <el-alert type="info" :closable="false" show-icon style="margin-bottom: 10px"
         title="比对基于当前需求链接重新读取（零模型调用），仅分析勾选的画布；确认后才会写库"
-        :description="`共比对 ${compareItems.length} 张画布：有变化 ${compareChangedCount} 张、原型中已不存在 ${compareMissingItems.length} 张、原型新增 ${compareAdditions.length} 张；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。三类差异可分别勾选后一次同步（替换 / 删除 / 新增），其余画布与其它产物按对应规则处理。`" />
+        :description="`共比对 ${compareItems.length} 张画布：有变化 ${compareChangedCount} 张、${compareReadIncomplete ? `读取不完整无法判定是否已删除 ${compareMissingUncertainCount} 张` : `原型中已不存在 ${compareMissingItems.length} 张`}、原型新增 ${compareAdditions.length} 张；本次读取到 ${compareNewCount} 页 / 库中 ${compareDbCount} 页。三类差异可分别勾选后一次同步（替换 / 删除 / 新增），其余画布与其它产物按对应规则处理。`" />
+      <el-alert v-if="compareReadIncomplete" type="error" :closable="false" show-icon
+        style="margin-bottom: 10px" title="本次读取不完整，无法判定画布是否被删除（「待删除」已隐藏）"
+        description="只读到很少的页面，通常是链接需要登录/cookie、网络异常或页面树未展开。为避免误删，后端已取消「画布已不存在」的判定；请先修复读取后重新比对。" />
       <el-alert v-if="compareUnreliable" type="error" :closable="false" show-icon
         style="margin-bottom: 10px" title="本次读取可能不完整，差异判定仅供参考"
         description="检测到原型 SPA 渲染异常 / 读取页数少于库中记录 / 重复截图告警：新截图可能不是真实画布内容，「有变化」可能是假阳性。因此下方默认不勾选任何画布，请逐张核对新旧截图预览，确认无误后再手动勾选替换；必要时先配置任务级 Cookie 再重新比对。" />
@@ -347,11 +350,16 @@
           </template>
         </el-table-column>
       </el-table>
-      <div v-if="compareMissingItems.length" class="cmp-section-title">
+      <div v-if="compareReadIncomplete && compareMissingUncertainCount" class="cmp-uncertain-tip">
+        ⓘ 另有 {{ compareMissingUncertainCount }} 张画布在本次读取中未匹配到，但读取不完整，
+        不能据此判定已被删除，因此未列入「待删除」。
+      </div>
+
+      <div v-if="!compareReadIncomplete && compareMissingItems.length" class="cmp-section-title">
         ② 原型中已不存在 → 删除画布（不可逆：连带清理该画布全部产物）
       </div>
-      <el-table v-if="compareMissingItems.length" :data="compareMissingItems" size="small"
-        border max-height="260">
+      <el-table v-if="!compareReadIncomplete && compareMissingItems.length"
+        :data="compareMissingItems" size="small" border max-height="260">
         <el-table-column width="50" align="center">
           <template #default="{ row }"><el-checkbox v-model="row._checked" /></template>
         </el-table-column>
@@ -422,8 +430,8 @@
           <b style="color: #67C23A">{{ compareAddPicked.length }}</b> 新增
         </span>
         <el-button size="small" @click="compareDialogVisible = false">取消</el-button>
-        <el-button size="small" type="danger" :loading="compareReplacing"
-          :disabled="!compareSyncTotal" @click="confirmCompareSync">
+        <el-button size="small" type="danger" :loading="compareSyncing"
+          :disabled="!compareSyncTotal || compareSyncing" @click="confirmCompareSync">
           同步选中的 {{ compareSyncTotal }} 张画布
         </el-button>
       </template>
@@ -481,8 +489,24 @@ export default {
       compareReplacing: false,
       compareTimer: null,
       _compareStartAt: 0,
+      // —— 防重入锁（2026-12-03）——
+      // 比对是「确认框 → POST → 2s 轮询」的长流程，连点会叠出多个确认框、
+      // 重复提交多个比对任务、并叠加多条轮询循环，页面直接卡死。
+      // _compareSubmitting：确认框打开到 POST 返回之间的窗口（此时 compareBusy 还是 false）
+      // _compareLockAt：加锁时间，用于 30 秒无进展时自愈，避免异常残留把按钮永久锁死
+      _compareSubmitting: false,
+      _compareLockAt: 0,
+      _comparePollGen: 0,
+      // 上一次轮询因超时结束 → 下次点击带 force 强制重开，避免被后端死任务"接管"
+      _compareForceNext: false,
+      // 同步（替换/删除/新增）确认后的提交锁，防止确认框阶段连点导致重复写库
+      _compareSyncSubmitting: false,
       // 读取可靠性：链接需登录/cookie 时 SPA 可能不渲染，截图差异是假阳性
       compareUnreliable: false,
+      // 读取失败/不完整（只读到 0 页或不足库中一半）：此时「没匹配到」只代表没读到，
+      // 不能判定画布被删除。为 true 时隐藏「待删除」区块，避免误删。
+      compareReadIncomplete: false,
+      compareMissingUncertainCount: 0,
       compareNewCount: 0,
       compareDbCount: 0,
       deletingPages: false,
@@ -639,6 +663,14 @@ export default {
         + this.compareMissingPicked.length
         + this.compareAddPicked.length
     },
+    /** 比对入口是否锁住（比对中 或 确认框已弹出正在提交）→ 模板据此禁用按钮 */
+    compareLocked() {
+      return this.compareBusy || this._compareSubmitting
+    },
+    /** 同步（写库）入口是否锁住 → 防止不可逆操作被重复提交 */
+    compareSyncing() {
+      return this.compareReplacing || this._compareSyncSubmitting
+    },
   },
   watch: {
     // 切到「用例集合」tab 时才需要逐页用例产物（allCases/allSmoke 会遍历
@@ -661,6 +693,10 @@ export default {
       clearTimeout(this.compareTimer)
       this.compareTimer = null
     }
+    // 作废所有在途轮询，并释放重入锁，防止下次进入页面按钮已被锁死
+    this._comparePollGen += 1
+    this._compareSubmitting = false
+    this._compareSyncSubmitting = false
     // 防抖没到点就离开页面时，必须补一次写回，否则最后一次勾选会丢
     if (this._selTimer) {
       clearTimeout(this._selTimer)
@@ -740,11 +776,26 @@ export default {
       }
     },
     async startCompare() {
+      // 防重入：比对中 / 确认框已弹出 / 正在提交，一律忽略重复点击。
+      // 连点的后果不是"多弹一次框"这么轻：会并发 POST 出两个比对任务，
+      // 并叠加多条 2 秒轮询循环，主线程被刷爆后表现为整个看板卡死。
+      if (this.compareBusy || this._compareSubmitting) {
+        // 自愈：确认框被浏览器挂起等异常情况下，锁可能残留且 compareBusy 未置位
+        if (this._compareSubmitting && !this.compareBusy
+            && Date.now() - this._compareLockAt > 30 * 1000) {
+          this._compareSubmitting = false
+        } else {
+          this.$message.warning('比对已在进行中，请等待本轮完成，无需重复点击')
+          return
+        }
+      }
       const count = this.compareTargetCount
       if (!count) {
         this.$message.warning('请先在「画布任务看板」勾选要比对的画布')
         return
       }
+      this._compareSubmitting = true
+      this._compareLockAt = Date.now()
       try {
         await this.$confirm(
           `将用当前需求链接重新读取原型（零模型调用、不写库），比对勾选的 ${count} 张画布有无变化。\n\n` +
@@ -752,16 +803,26 @@ export default {
           '比对选中画布', { type: 'info', confirmButtonText: '开始比对', cancelButtonText: '取消' }
         )
       } catch (e) {
+        this._compareSubmitting = false
         return
       }
+      this._compareSubmitting = false
       this.compareBusy = true
       this.compareId = ''
+      // 清空上一轮结论，避免旧的「读取不完整」告警残留到本轮
+      this.compareReadIncomplete = false
+      this.compareMissingUncertainCount = 0
+      this.compareItems = []
+      this.compareAdditions = []
+      this.compareWarnings = []
       try {
         const res = await request({
           url: `${this.base()}/${this.protoId}/compare-pages/`,
           method: 'post',
-          data: { page_ids: this.compareTargetIds },
+          // force：上一次轮询超时后允许强制重开（后端可能残留 status=running 的死任务）
+          data: { page_ids: this.compareTargetIds, force: !!this._compareForceNext },
         })
+        this._compareForceNext = false
         this.compareId = res.data.compare_id
         this._compareStartAt = Date.now()
         this.$message({
@@ -779,10 +840,17 @@ export default {
         clearTimeout(this.compareTimer)
         this.compareTimer = null
       }
+      // 代际号：每轮轮询一个 gen，只有最新一代的 tick 才允许续期。
+      // 避免历史遗留的 tick 链（旧比对未结束/重复提交）与新的一起并行发请求。
+      const gen = ++this._comparePollGen
       const tick = async () => {
+        if (gen !== this._comparePollGen) return
         if (!this.compareBusy || !this.compareId) return
         if (Date.now() - this._compareStartAt > 10 * 60 * 1000) {
           this.compareBusy = false
+          this.compareTimer = null
+          // 下一轮点击强制重开：后端可能残留 status=running 的死任务，否则会一直被"接管"
+          this._compareForceNext = true
           this.$message.error('比对超时（10 分钟），请检查链接是否可访问后重试')
           return
         }
@@ -793,14 +861,19 @@ export default {
             params: { compare_id: this.compareId },
           })
           const d = res.data
+          // 请求期间又开了新一轮比对：本轮结果直接丢弃，不覆盖新状态
+          if (gen !== this._comparePollGen) return
           if (d.status === 'done') {
             this.compareBusy = false
+            this.compareTimer = null
             this.compareUnreliable = !!d.unreliable
+            this.compareReadIncomplete = !!d.read_incomplete
+            this.compareMissingUncertainCount = d.missing_uncertain_count || 0
             this.compareNewCount = d.new_page_count || 0
             this.compareDbCount = d.db_page_count || 0
             this.compareItems = (d.items || []).map(x => ({
               ...x,
-              // 读取不可靠时一律不自动勾选，避免把空白页误判成「有变化」而误替换；
+              // 读取不可靠/不完整时一律不自动勾选，避免把空白页误判成「有变化」而误替换；
               // 「原型中已不存在」是删除操作（不可逆），一律默认不勾选。
               _checked: !!x.changed && !x.missing && !d.unreliable,
               _chosen: x.matched_by === 'ambiguous' ? null : (x.new_page_no || null),
@@ -809,7 +882,10 @@ export default {
             this.compareAdditions = (d.additions || []).map(x => ({ ...x, _checked: false }))
             this.compareWarnings = d.warnings || []
             this.compareDialogVisible = true
-            if (!this.compareChangedCount
+            if (this.compareReadIncomplete) {
+              // 读取不完整时"没有差异"不代表一致，不能提示"无需同步"
+              this.$message.warning('本次读取不完整，未做「画布已删除」判定，请先修复链接读取后重新比对')
+            } else if (!this.compareChangedCount
                 && !this.compareMissingItems.length
                 && !this.compareAdditions.length) {
               this.$message.info('比对完成：库中画布与原型一致，无需同步')
@@ -818,6 +894,7 @@ export default {
           }
           if (d.status === 'failed') {
             this.compareBusy = false
+            this.compareTimer = null
             this.$message.error('比对失败：' + (d.error || '未知错误'))
             return
           }
@@ -829,6 +906,12 @@ export default {
       this.compareTimer = setTimeout(tick, 2500)
     },
     async confirmCompareSync() {
+      // 防重入：确认框打开到写库返回之间连点会重复调用 apply-page-replacements，
+      // 而替换/删除是不可逆写库，重复提交风险远大于"卡一下"。
+      if (this.compareReplacing || this._compareSyncSubmitting) {
+        this.$message.warning('同步已在进行中，请等待完成')
+        return
+      }
       const replaceItems = (this.compareReplaceItems || []).filter(x => x._checked)
       const missingItems = (this.compareMissingItems || []).filter(x => x._checked)
       const addItems = (this.compareAdditions || []).filter(x => x._checked)
@@ -867,6 +950,7 @@ export default {
         blocks.push(`【新增 ${addItems.length} 张】${addItems.map(label).join('、')}\n`
           + '  只建空行并纳入后续流程，不生成任何产物。')
       }
+      this._compareSyncSubmitting = true
       try {
         await this.$confirm(
           `将同步以下画布：\n\n${blocks.join('\n\n')}\n\n` +
@@ -875,8 +959,10 @@ export default {
           '确认同步画布', { type: 'warning', confirmButtonText: '确认同步', cancelButtonText: '取消' }
         )
       } catch (e) {
+        this._compareSyncSubmitting = false
         return
       }
+      this._compareSyncSubmitting = false
       this.compareReplacing = true
       try {
         const res = await request({
@@ -1484,6 +1570,17 @@ export default {
   color: #303133;
   padding-left: 8px;
   border-left: 3px solid #409EFF;
+}
+/* 读取不完整时「未匹配到」的画布数量提示（不列入待删除） */
+.cmp-uncertain-tip {
+  margin: 12px 0 4px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #B88230;
+  background: #FDF6EC;
+  border: 1px solid #FAECD8;
+  border-radius: 4px;
 }
 .canvas-board {
   padding: 16px 20px 40px;

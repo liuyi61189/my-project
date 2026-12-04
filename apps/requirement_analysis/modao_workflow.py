@@ -5976,6 +5976,44 @@ def read_compare_status(proto_uuid, compare_id):
     return data if isinstance(data, dict) else None
 
 
+def find_running_compare(proto_uuid, max_age_sec=900):
+    """查找仍在运行中的比对任务，供接口层做「重复点击」兜底。
+
+    背景（2026-12-03）：比对要独占浏览器逐页读取（3~10 分钟），前端连点会并发起
+    多个浏览器实例抢 CPU/内存，表现就是"点了没反应、页面卡死"。
+    判据：status == 'running' 且状态文件 mtime 在 max_age_sec 内。
+    必须带 mtime 上限 —— 后端重启/线程崩溃时状态文件会永远停在 running，
+    没有上限就会把该任务的比对永久锁死。
+    返回 compare_id（没有则返回空串）。
+    """
+    try:
+        d = os.path.join(MEDIA_ROOT, 'modao', str(proto_uuid), COMPARE_STATUS_DIR)
+        if not os.path.isdir(d):
+            return ''
+        newest_cid, newest_mtime = '', 0.0
+        now = time.time()
+        for name in os.listdir(d):
+            if not name.endswith('.json') or not _cmp_safe_id(name[:-5]):
+                continue
+            p = os.path.join(d, name)
+            try:
+                mtime = os.path.getmtime(p)
+            except OSError:
+                continue
+            if now - mtime > max_age_sec or mtime <= newest_mtime:
+                continue
+            try:
+                with open(p, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except Exception:  # noqa: BLE001
+                continue
+            if isinstance(data, dict) and data.get('status') == 'running':
+                newest_cid, newest_mtime = name[:-5], mtime
+        return newest_cid
+    except Exception:  # noqa: BLE001
+        return ''
+
+
 def prune_compare_status(proto_uuid, keep=3):
     """只保留最近 keep 个比对状态文件，避免 media 卷堆积。"""
     try:
@@ -6210,6 +6248,13 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
         wanted = {int(x) for x in page_ids}
         rows = [r for r in rows if r.id in wanted]
 
+    # 读取不完整护栏（2026-12-03）：链接打不开/需要登录/页面树未展开时读到 0 页或很少几页，
+    # 此时「某画布没匹配到」只说明**没读到**，不能等同「产品把它删了」。
+    # 否则弹窗会列出整批「待删除」，诱导用户把好画布全删掉（生产实测踩过）。
+    db_page_count = proto.pages.count()
+    read_incomplete = (len(new_pages) == 0
+                       or (db_page_count > 0 and len(new_pages) < db_page_count * 0.5))
+
     items = []
     for row in rows:
         key = (int(row.page_no or 0), (row.page_name or '').strip())
@@ -6249,18 +6294,25 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
             'item_cid': c.get('item_cid') or '', 'screenshot': c.get('screenshot') or '',
         } for c in cands]
         if np_ is None:
-            _missing = matched_by == 'not_found'
+            _missing = matched_by == 'not_found' and not read_incomplete
+            if matched_by == 'ambiguous':
+                _reason = '新链接里有多个画布内容高度相似，无法自动判定对应关系，请在下拉框手动选一张'
+            elif read_incomplete:
+                _reason = (f'本次读取不完整（只读到 {len(new_pages)} 页 / 库中 {db_page_count} 页），'
+                           f'无法判断该画布是否还存在；请先修复链接读取再比对')
+            else:
+                _reason = ('新链接中已找不到该画布（名字与内容都不匹配，产品可能已删除），'
+                           '勾选后将按「删除画布」处理')
             items.append({**base, 'matched_by': matched_by, 'changed': False,
                           'shot_changed': None, 'text_changed': False, 'basis': 'none',
                           'old_sha': str(old_entry.get('screenshot_sha256') or '')[:16],
                           'new_sha': '', 'old_text_len': len(str(old_entry.get('text') or '')),
                           'new_text_len': 0, 'missing': _missing,
+                          # 读取不完整 → 「没匹配到」不代表被删除，前端据此不展示「待删除」
+                          'missing_uncertain': bool(read_incomplete and matched_by == 'not_found'),
                           'name_changed': False,
                           'content_sim': round(_content_sim, 3),
-                          'reason': ('新链接里有多个画布内容高度相似，无法自动判定对应关系，请在下拉框手动选一张'
-                                     if matched_by == 'ambiguous'
-                                     else '新链接中已找不到该画布（名字与内容都不匹配，产品可能已删除），'
-                                          '勾选后将按「删除画布」处理')})
+                          'reason': _reason})
             continue
         _old_ident = (int(row.page_no or 0), (row.page_name or '').strip())
         _new_ident = _cmp_page_key(np_)
@@ -6305,8 +6357,11 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
     # 真实场景：链接需要登录/cookie 时，墨刀 SPA 可能不渲染（body 0 字），
     # 此时截到的可能是空白页，与旧截图必然「不同」→ 差异判定是假阳性。
     # 把这类情况显式暴露给前端：强提示 + 不自动勾选，交由用户看图后手动确认。
-    db_page_count = proto.pages.count()
-    if len(new_pages) < db_page_count:
+    if read_incomplete:
+        warnings.append(
+            f'⚠️ 本次读取只拿到 {len(new_pages)} 页（库中 {db_page_count} 页），判定为读取失败/不完整：'
+            f'已取消「画布已删除」的判定，请先修复链接读取（登录/cookie/网络）后重新比对')
+    elif len(new_pages) < db_page_count:
         warnings.append(
             f'本次轻量读取到 {len(new_pages)} 页，少于库中已记录的 {db_page_count} 页；'
             f'可能有画布被删除、链接需要登录/cookie，或页面树未完全展开，请核对后再替换')
@@ -6342,6 +6397,9 @@ def compare_pages_for_proto(proto, page_ids, compare_id, cookies='',
         'items': items,
         'additions': additions,
         'missing_count': sum(1 for it in items if it.get('missing')),
+        # 读取失败/不完整：前端据此隐藏「待删除」并提示先修复读取
+        'read_incomplete': read_incomplete,
+        'missing_uncertain_count': sum(1 for it in items if it.get('missing_uncertain')),
         'new_pages': [cmp_slim_page(p) for p in new_pages],
         'warnings': warnings[:20],
         'unreliable': unreliable,

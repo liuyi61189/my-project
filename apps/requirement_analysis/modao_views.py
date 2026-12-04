@@ -2825,7 +2825,7 @@ def modao_export_smoke_zentao(request, pk):
 from apps.requirement_analysis.modao_workflow import (  # noqa: E402
     compare_pages_for_proto, apply_replacements_for_proto,
     read_compare_status, write_compare_status, prune_compare_status,
-    delete_pages_for_proto, add_pages_for_proto,
+    find_running_compare, delete_pages_for_proto, add_pages_for_proto,
 )
 
 
@@ -2865,8 +2865,14 @@ def modao_compare_pages(request, pk):
             'progress': data.get('progress') or '',
             'created_at': data.get('created_at') or '',
             'items': data.get('items') or [],
+            # 原型新增的画布：漏了这条前端「③ 新增画布」永远为空（2026-12-03 修）
+            'additions': data.get('additions') or [],
             'warnings': data.get('warnings') or [],
             'unreliable': bool(data.get('unreliable')),
+            # 读取失败/不完整：前端据此隐藏「待删除」并提示先修复读取，必须透传
+            'read_incomplete': bool(data.get('read_incomplete')),
+            'missing_count': data.get('missing_count') or 0,
+            'missing_uncertain_count': data.get('missing_uncertain_count') or 0,
             'new_page_count': data.get('new_page_count') or 0,
             'db_page_count': data.get('db_page_count') or 0,
             'zero_model_calls': bool(data.get('zero_model_calls')),
@@ -2897,6 +2903,19 @@ def modao_compare_pages(request, pk):
     if _running_proto_run(proto.pk) or _running_page_runs(proto.pk):
         return Response({'detail': '该任务正在生成中，请等运行结束后再比对'},
                         status=http_status.HTTP_409_CONFLICT)
+
+    # 重复点击兜底（2026-12-03）：比对要独占浏览器逐页读取 3~10 分钟，连点会并发起
+    # 多个 Playwright 实例抢 CPU/内存 → 表现为"点了没反应 / 页面卡死"。
+    # 前端已有防抖，这里再兜一层：已有 running 的比对就直接接管它，不再起新一轮读取。
+    # force=true 用于前端超时后的人工重试：上一轮可能已死但状态文件仍是 running
+    force = bool(request.data.get('force'))
+    running_cid = '' if force else find_running_compare(proto.uuid)
+    if running_cid:
+        return Response({
+            'compare_id': running_cid,
+            'reused': True,
+            'message': '已有一个比对正在进行中，已接入其进度（无需重复点击）',
+        })
 
     try:
         prune_compare_status(proto.uuid, keep=2)
