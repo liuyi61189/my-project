@@ -146,22 +146,35 @@ def _fmt_elapsed(sec):
     return '%d 分 %02d 秒' % (mins, secs)
 
 
-def _lock_run_or_409(request, proto, action, page_ids):
+def _lock_run_or_409(request, proto, action, page_ids, verb=None):
     """统一并发锁入口：任务级与画布级互斥，画布之间可并行。
 
     返回 ``(keys, error_response)``；keys 必须在 job 的 finally 里交给 ``_release_runs``。
+
+    verb（2026-12-03 新增）：调用方的动作动词（如 '删除' / '替换'）。
+    默认 None = 生成语境，409 文案会引导「勾选强制重跑后再提交」；
+    删除/替换入口**没有**这个勾选项，不传 verb 会让用户去找一个不存在的按钮，
+    所以非生成类调用必须传 verb。
     """
     force = bool(request.data.get('force_run')) if hasattr(request, 'data') else False
+    # 生成语境：线程中断可强制重跑；其它动作只能等当前批跑完
+    op_tail = ('若确认原线程已中断，可勾选「强制重跑」后再提交。' if not verb
+               else '请等这些画布跑完后再%s。' % verb)
 
     if page_ids:
         # 画布级：任务级全量在跑时拒绝（全量已经覆盖这些画布，再跑就是重复消耗）
         running_proto = _running_proto_run(proto.pk)
         if running_proto and not force:
+            if verb:
+                hint = ('全量运行正在写所有画布，此时%s会与它互相覆盖，'
+                        '请等全量结束后再%s。' % (verb, verb))
+            else:
+                hint = ('全量运行已覆盖所有画布，单独再跑同一批画布只会重复消耗模型额度。'
+                        '若确认原线程已中断，可勾选「强制重跑」后再提交。')
             return [], Response({
-                'detail': '该任务正在全量生成中（%s，动作 %s），本次未启动。'
-                          '全量运行已覆盖所有画布，单独再跑同一批画布只会重复消耗模型额度。'
-                          '若确认原线程已中断，可勾选「强制重跑」后再提交。'
-                          % (_fmt_elapsed(running_proto['elapsed_sec']), running_proto['action'] or '-'),
+                'detail': '该任务正在全量生成中（%s，动作 %s），本次未%s。'
+                          % (_fmt_elapsed(running_proto['elapsed_sec']),
+                             running_proto['action'] or '-', verb or '启动') + hint,
                 'proto_running': running_proto,
             }, status=http_status.HTTP_409_CONFLICT)
 
@@ -178,10 +191,10 @@ def _lock_run_or_409(request, proto, action, page_ids):
             parts.append('%s（已运行 %s）' % (
                 names.get(c['page_id'], '画布#%s' % c['page_id']),
                 _fmt_elapsed(c['elapsed_sec'])))
+        head = ('以下画布正在生成中，本次未启动（避免同一画布并行跑多份、重复消耗模型额度）：'
+                if not verb else '以下画布正在生成中，本次未%s：' % verb)
         return [], Response({
-            'detail': '以下画布正在生成中，本次未启动（避免同一画布并行跑多份、重复消耗模型额度）：'
-                      + '、'.join(parts)
-                      + '。若确认原线程已中断（如容器重启），可勾选「强制重跑」后再提交。',
+            'detail': head + '、'.join(parts) + '。' + op_tail,
             'conflicts': conflicts,
         }, status=http_status.HTTP_409_CONFLICT)
 
@@ -2551,9 +2564,165 @@ def modao_import_xmind(request, pk):
         'requirement_summary': new_yaml,
     })
 
+# ---------- 禅道导入格式（2026-12-03 重写，与冒烟直通车无关）----------
+# 禅道「导入 CSV」的硬规则（每条都踩过）：
+#   1) 「用例标题」「用例类型」必填，缺任一项整条会被**静默忽略**；
+#   2) 「步骤」「预期」每行以「序号.」开头，且**按行一一对应**，行数不齐会丢步骤；
+#   3) 「类型可选值列表」「阶段可选值列表」是导出模板的提示列，不是导入字段，
+#      带上会被当成额外数据列（老实现就是 12 列，禅道识别错列）；
+#   4) 「所属模块」必须带 (#模块ID) 才命中，我们拿不到禅道内部 ID，一律留空，
+#      由导入页面上选的模块统一接收（写死路径会让整批行被跳过）；
+#   5) UTF-8 **不能带 BOM**：带 BOM 时首列表头会读成 "\ufeff用例标题"，
+#      与必填字段匹配不上，整批判无效并弹「没有数据」（老实现用 utf-8-sig，就是这个坑）。
+ZENTAO_IMPORT_HEADERS = ['用例标题', '所属模块', '优先级', '用例类型',
+                         '适用阶段', '前置条件', '步骤', '预期']
+
+
+def _zt_cell(value):
+    """单元格净化：去 BOM 残留与首尾空白，内部换行统一成 \\n。
+
+    禅道解析器对 \\r 和 BOM 很敏感，混进去会导致行错位或整批判空。
+    """
+    text = '' if value is None else str(value)
+    text = text.replace('\ufeff', '').replace('\r\n', '\n').replace('\r', '\n')
+    return text.strip()
+
+
+def _render_zentao_csv(headers, rows, encode='utf-8'):
+    """渲染成 CSV 字节。**刻意不带 BOM**（理由见上方第 5 条）。"""
+    import csv
+    import io
+
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\r\n')
+    writer.writerow([_zt_cell(h) for h in headers])
+    for r in rows:
+        writer.writerow([_zt_cell(c) for c in r])
+    text = out.getvalue()
+    if (encode or '').lower() == 'gbk':
+        return text.encode('gbk', errors='replace')
+    return text.encode('utf-8')
+
+
+# 步骤序号前缀。不同分隔符区别对待：
+# - `1.` 后面必须跟空白或行尾，否则正文 `1.5 秒后点击` 会被误删成 `5 秒后点击`；
+# - `1、` `1)` `1．` 不会被数字连写，无歧义，不要求空白。
+# 序号最多 3 位：再多就不是步骤编号了，同时避免 `2026. 计划` 这类年份被当成序号。
+_STEP_NO_RE = re.compile(r'^\s*\d{1,3}\s*(?:[、)．]\s*|\.(?:\s+|$))')
+
+
+def _strip_step_numbers(items):
+    """去掉步骤/预期里**已经自带**的「序号.」前缀，保持原顺序。
+
+    为什么要成组判断而不是逐条无脑剥离：上游步骤若已带 `1. xxx`，再拼一次序号
+    就成了 `1. 1. xxx`；但正文本身也可能以数字开头（`1.5 秒后点击保存`），
+    逐条宽松正则会误删成 `5 秒后点击保存`。所以只有当**多数条目**都呈
+    「数字 + 分隔符」形状时，才认定这批是自带套序号并整体剥离；否则原样返回
+    （宁可多一层序号，也不能改坏步骤内容）。阈值 60%，容许人工删掉个别序号。
+    """
+    items = [str(s).strip() for s in (items or []) if str(s).strip()]
+    if not items:
+        return []
+    hits = sum(1 for s in items if _STEP_NO_RE.match(s))
+    need = max(1, (len(items) * 3 + 4) // 5)      # ceil(0.6 * n)
+    if hits >= need:
+        items = [_STEP_NO_RE.sub('', s).strip() for s in items]
+    return [s for s in items if s]
+
+
+def _split_lines(value):
+    """把 list / 多行字符串统一成字符串列表。"""
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+    return [x.strip() for x in re.split(r'\r?\n', str(value or '')) if x.strip()]
+
+
+def _build_zentao_rows(cases):
+    """每条冒烟用例 → 禅道里的一条独立用例（multi 布局，默认行为）。"""
+    pri_map = {'P0': '1', 'P1': '2', 'P2': '3', 'P3': '4'}
+    rows = []
+    for c in cases:
+        title = (c.get('title') or '').strip() or '未命名冒烟用例'
+        precondition = (c.get('precondition') or '').strip()
+
+        step_items = _strip_step_numbers(
+            _split_lines(c.get('stepsList') or c.get('steps')))
+        if not step_items:
+            # 没有步骤的用例在禅道里无法执行，用标题兜底
+            step_items = [title]
+        steps_text = '\n'.join(f'{i + 1}. {s}' for i, s in enumerate(step_items))
+
+        exp_items = _strip_step_numbers(_split_lines(c.get('expected')))
+        n = len(step_items)
+        if len(exp_items) == n:
+            pass
+        elif len(exp_items) == 1 and n > 1:
+            # 只有一条「整条用例的最终结果」→ 对齐到最后一步，前面留空
+            exp_items = [''] * (n - 1) + exp_items
+        else:
+            exp_items = (exp_items + [''] * n)[:n]
+        expected_text = '\n'.join(
+            f'{i + 1}. {exp_items[i]}' if exp_items[i] else f'{i + 1}.'
+            for i in range(n))
+
+        rows.append([
+            title, '', pri_map.get(c.get('priority'), '1'),
+            '功能测试', '冒烟测试阶段', precondition, steps_text, expected_text,
+        ])
+    return list(ZENTAO_IMPORT_HEADERS), rows
+
+
+def _case_step_and_expected(c):
+    """取单条冒烟用例的「动作链」与「最终结果」，去掉自带序号。"""
+    action = ' → '.join(_strip_step_numbers(
+        _split_lines(c.get('stepsList') or c.get('steps') or c.get('test_steps'))))
+    expectation = '；'.join(_strip_step_numbers(_split_lines(c.get('expected'))))
+    return action, expectation
+
+
+def _build_zentao_single_row(cases, case_title):
+    """整份冒烟清单 → 禅道里的 **1 条用例**（single 布局）。
+
+    - 用例标题 = 导出文件名主名（调用方传入，保证标题与文件名一致）；
+    - 每条冒烟用例压成这条用例的一个步骤：`序号. 用例标题：动作链`，不带画布前缀；
+    - 预期与步骤逐行对应，写该条冒烟用例的通过标准；
+    - 前置条件写明「共 N 条、覆盖 M 个画布」。
+    """
+    headers = list(ZENTAO_IMPORT_HEADERS)
+    if not cases:
+        return headers, []
+
+    steps, exps, canvases = [], [], []
+    for i, c in enumerate(cases, 1):
+        title = (c.get('title') or '').strip() or '未命名冒烟用例'
+        canvas = (c.get('sourceCanvas') or c.get('module') or '').strip()
+        if canvas and canvas not in canvases:
+            canvases.append(canvas)
+        action, expectation = _case_step_and_expected(c)
+        text = f'{title}：{action}' if action and action != title else title
+        steps.append(f'{i}. {text}')
+        exps.append(f'{i}. {expectation}' if expectation else f'{i}.')
+
+    precondition = (f'共 {len(cases)} 条冒烟用例，覆盖 {len(canvases)} 个画布；'
+                    f'按步骤顺序逐条执行，每步对应一条冒烟场景。')
+    row = [
+        (case_title or '冒烟测试').strip(), '', '1', '功能测试', '冒烟测试阶段',
+        precondition, '\n'.join(steps), '\n'.join(exps),
+    ]
+    return headers, [row]
+
+
 @api_view(['POST', 'GET'])
 def modao_export_smoke_zentao(request, pk):
-    """导出冒烟用例为禅道导入格式（支持 CSV UTF-8 / GBK 及 Excel）。"""
+    """导出冒烟用例为禅道导入格式（CSV UTF-8 / GBK 及 Excel）。
+
+    请求参数：
+    - layout: `multi`（默认，每条冒烟一条用例，保持历史行为）
+              / `single`（整份压成 1 条用例，标题取 `case_title`，前端导出按钮用这个）
+    - case_title: single 布局下的用例标题（= 导出文件名主名）
+    - encode: `utf-8`（默认，无 BOM）/ `gbk`
+    - format: `csv`（默认）/ `xlsx`
+    """
     import io
     import csv
     import urllib.parse
@@ -2564,15 +2733,23 @@ def modao_export_smoke_zentao(request, pk):
     cases = None
     encode = 'utf-8'
     fmt = 'csv'
+    # 默认 multi（历史行为：每条冒烟一条用例）。不带 layout 的旧调用/脚本行为不变；
+    # 前端导出按钮显式传 single（整份压成 1 条，标题取文件名）。
+    layout = 'multi'
+    case_title = ''
 
     if request.method == 'POST':
         data = request.data or {}
         cases = data.get('cases')
         encode = (data.get('encode') or 'utf-8').lower()
         fmt = (data.get('format') or 'csv').lower()
+        layout = (data.get('layout') or 'multi').lower()
+        case_title = data.get('case_title') or ''
     else:
         encode = (request.GET.get('encode') or 'utf-8').lower()
         fmt = (request.GET.get('format') or 'csv').lower()
+        layout = (request.GET.get('layout') or 'multi').lower()
+        case_title = request.GET.get('case_title') or ''
 
     if not cases:
         cases = []
@@ -2595,86 +2772,334 @@ def modao_export_smoke_zentao(request, pk):
                 except Exception:
                     pass
 
-    headers = [
-        '所属模块', '用例标题', '前置条件', '步骤', '预期',
-        '关键词', '优先级', '用例类型', '适用阶段', '',
-        '类型可选值列表', '阶段可选值列表'
-    ]
-    type_options = "功能测试\n性能测试\n配置相关\n安装部署\n安全相关\n接口测试\n单元测试\n其他"
-    stage_options = "单元测试阶段\n功能测试阶段\n集成测试阶段\n系统测试阶段\n冒烟测试阶段\n版本验证阶段"
-    pri_map = {'P0': '1', 'P1': '2', 'P2': '3', 'P3': '4'}
-
-    rows = []
-    for idx, c in enumerate(cases):
-        canvas = (c.get('sourceCanvas') or '').strip()
-        mod = (c.get('module') or '').strip()
-        if canvas and mod:
-            if mod.startswith(canvas):
-                module_path = f"/{mod}"
-            else:
-                module_path = f"/{canvas}/{mod}"
-        else:
-            module_path = f"/{canvas or mod or '冒烟用例'}"
-
-        title = (c.get('title') or '未命名冒烟用例').strip()
-        precondition = (c.get('precondition') or '').strip()
-
-        steps = c.get('stepsList') or c.get('steps') or []
-        if isinstance(steps, list):
-            steps_text = '\n'.join(f"{i+1}. {s}" for i, s in enumerate(steps))
-        else:
-            steps_text = str(steps).strip()
-
-        expected = c.get('expected') or ''
-        if isinstance(expected, list):
-            expected_text = '\n'.join(f"{i+1}. {e}" for i, e in enumerate(expected))
-        else:
-            expected_text = str(expected).strip()
-
-        priority = pri_map.get(c.get('priority'), '1')
-        ref_type = type_options if idx == 0 else ''
-        ref_stage = stage_options if idx == 0 else ''
-
-        rows.append([
-            module_path, title, precondition, steps_text, expected_text,
-            '冒烟用例', priority, '功能测试', '冒烟测试阶段', '',
-            ref_type, ref_stage
-        ])
-
     safe_title = re.sub(r'[\\/:*?"<>|]', '_', (proto.title or f'proto_{pk}').strip()) or f'proto_{pk}'
+
+    single = layout != 'multi'
+    if single:
+        # 单条用例的标题 = 导出文件名主名，两者必须一致（用户按文件名认用例）
+        case_name = (case_title or '').strip() or f'{safe_title}_冒烟测试'
+        case_name = re.sub(r'[\\/:*?"<>|]', '_', case_name)
+        headers, rows = _build_zentao_single_row(cases, case_name)
+    else:
+        case_name = ''
+        headers, rows = _build_zentao_rows(cases)
 
     if fmt == 'xlsx':
         wb = openpyxl.Workbook()
         ws = wb.active
         ws.title = '用例'
-        ws.append(headers)
+        ws.append([_zt_cell(h) for h in headers])
         for r in rows:
-            ws.append(r)
+            ws.append([_zt_cell(c) for c in r])
         out = io.BytesIO()
         wb.save(out)
-        filename = f"{safe_title}_冒烟用例_禅道.xlsx"
+        filename = f"{case_name}.xlsx" if single else f"{safe_title}_冒烟用例_禅道.xlsx"
         resp = HttpResponse(out.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
         return resp
+
+    content = _render_zentao_csv(headers, rows, encode)
+    if (encode or '').lower() == 'gbk':
+        charset = 'gbk'
+        suffix = '_GBK'
     else:
-        out = io.StringIO()
-        writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\r\n')
-        writer.writerow(headers)
-        for r in rows:
-            writer.writerow(r)
-        csv_str = out.getvalue()
+        charset = 'utf-8'
+        suffix = '_UTF8'
+    if single:
+        filename = f"{case_name}{suffix}.csv"
+    else:
+        filename = f"{safe_title}_冒烟用例_禅道{suffix}.csv"
 
-        if encode == 'gbk':
-            content = csv_str.encode('gbk', errors='replace')
-            filename = f"{safe_title}_冒烟用例_禅道_GBK.csv"
-            charset = 'gbk'
-        else:
-            # UTF-8 带 BOM，兼容禅道 UTF-8 导入并防止 Windows Excel 打开乱码
-            content = csv_str.encode('utf-8-sig')
-            filename = f"{safe_title}_冒烟用例_禅道_UTF8.csv"
-            charset = 'utf-8'
+    resp = HttpResponse(content, content_type=f'text/csv; charset={charset}')
+    resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
+    return resp
 
-        resp = HttpResponse(content, content_type=f'text/csv; charset={charset}')
-        resp['Content-Disposition'] = f'attachment; filename="{urllib.parse.quote(filename)}"; filename*=UTF-8\'\'{urllib.parse.quote(filename)}'
-        return resp
+
+# ============================================================================
+# 画布局部比对 / 替换（2026-12-02）
+# ============================================================================
+# 与「重新读取当前任务」的区别：不删库重建、不清任务级全局产物、按 page_id 精确定位。
+# 前端两步：① POST compare-pages 启动轻量比对（零模型调用）→ 轮询 GET 拿差异清单
+#          ② 差异弹窗人工确认 → POST apply-page-replacements 才真正写库。
+# ============================================================================
+from apps.requirement_analysis.modao_workflow import (  # noqa: E402
+    compare_pages_for_proto, apply_replacements_for_proto,
+    read_compare_status, write_compare_status, prune_compare_status,
+    find_running_compare, delete_pages_for_proto, add_pages_for_proto,
+)
+
+
+def _compare_cookies(proto, request):
+    """复用 modao_extract 的 cookie 口径：任务级 → 请求体 → 共享 cookies 文件。"""
+    cookies = proto.auth_cookie or request.data.get('cookies', '')
+    if not cookies:
+        shared = os.path.join('media', 'modao_cookies.json')
+        if os.path.exists(shared):
+            try:
+                with open(shared, 'r', encoding='utf-8') as f:
+                    cookies = json.dumps(json.load(f))
+            except Exception:  # noqa: BLE001
+                pass
+    return cookies
+
+
+@api_view(['GET', 'POST'])
+def modao_compare_pages(request, pk):
+    """GET 查比对状态/结果；POST 启动一次轻量比对（异步）。
+
+    比对阶段纯读：不写任何业务表，结果只落 media 卷状态文件；
+    零模型调用（不传视觉/融合配置，extractor 只跑浏览器逐页截图 + DOM 文本）。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+
+    if request.method == 'GET':
+        cid = str(request.query_params.get('compare_id') or '')
+        data = read_compare_status(proto.uuid, cid)
+        if not data or data.get('proto_id') != proto.id:
+            return Response({'detail': '比对结果不存在或已失效，请重新发起比对'},
+                            status=http_status.HTTP_404_NOT_FOUND)
+        return Response({
+            'status': data.get('status'),
+            'progress': data.get('progress') or '',
+            'created_at': data.get('created_at') or '',
+            'items': data.get('items') or [],
+            # 原型新增的画布：漏了这条前端「③ 新增画布」永远为空（2026-12-03 修）
+            'additions': data.get('additions') or [],
+            'warnings': data.get('warnings') or [],
+            'unreliable': bool(data.get('unreliable')),
+            # 读取失败/不完整：前端据此隐藏「待删除」并提示先修复读取，必须透传
+            'read_incomplete': bool(data.get('read_incomplete')),
+            'missing_count': data.get('missing_count') or 0,
+            'missing_uncertain_count': data.get('missing_uncertain_count') or 0,
+            'new_page_count': data.get('new_page_count') or 0,
+            'db_page_count': data.get('db_page_count') or 0,
+            'zero_model_calls': bool(data.get('zero_model_calls')),
+            'error': data.get('error') or '',
+        })
+
+    # ---- POST：启动比对 ----
+    if proto.source_type == 'text':
+        return Response({'detail': '文本来源没有原型画布，无需比对'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    raw_ids = request.data.get('page_ids') or []
+    if isinstance(raw_ids, str):
+        raw_ids = [x for x in raw_ids.replace(',', ' ').split() if x.strip()]
+    try:
+        page_ids = [int(x) for x in raw_ids]
+    except (TypeError, ValueError):
+        return Response({'detail': 'page_ids 必须是整数数组'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if not page_ids:
+        return Response({'detail': '请先在画布任务看板勾选要比对的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
+    page_ids = [x for x in page_ids if x in valid_ids]
+    if not page_ids:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    # 比对要独占浏览器逐页读取，与正在跑的生成任务互斥（纯读也要避免抢资源/互相干扰）
+    if _running_proto_run(proto.pk) or _running_page_runs(proto.pk):
+        return Response({'detail': '该任务正在生成中，请等运行结束后再比对'},
+                        status=http_status.HTTP_409_CONFLICT)
+
+    # 重复点击兜底（2026-12-03）：比对要独占浏览器逐页读取 3~10 分钟，连点会并发起
+    # 多个 Playwright 实例抢 CPU/内存 → 表现为"点了没反应 / 页面卡死"。
+    # 前端已有防抖，这里再兜一层：已有 running 的比对就直接接管它，不再起新一轮读取。
+    # force=true 用于前端超时后的人工重试：上一轮可能已死但状态文件仍是 running
+    force = bool(request.data.get('force'))
+    running_cid = '' if force else find_running_compare(proto.uuid)
+    if running_cid:
+        return Response({
+            'compare_id': running_cid,
+            'reused': True,
+            'message': '已有一个比对正在进行中，已接入其进度（无需重复点击）',
+        })
+
+    try:
+        prune_compare_status(proto.uuid, keep=2)
+        cid = uuid_lib.uuid4().hex[:12]
+        write_compare_status(proto.uuid, cid, {
+            'proto_id': proto.id, 'compare_id': cid, 'status': 'running',
+            'progress': '正在逐页读取当前需求链接（零模型调用，约 3-5 分钟）…',
+            'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
+            'items': [], 'new_pages': [], 'warnings': [],
+            'zero_model_calls': True, 'error': '',
+        })
+    except Exception as e:  # noqa: BLE001
+        return Response({'detail': f'无法创建比对任务：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    cookies = _compare_cookies(proto, request)
+    headless = bool(request.data.get('headless', True))
+    source_type = proto.source_type
+
+    def job():
+        from django.db import close_old_connections
+        close_old_connections()
+        try:
+            p = ModaoPrototype.objects.get(pk=proto.pk)
+            compare_pages_for_proto(p, page_ids, cid, cookies=cookies,
+                                    headless=headless, source_type=source_type)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f'[画布局部比对] 失败: {e}\n{traceback.format_exc()[:1500]}')
+            try:
+                write_compare_status(proto.uuid, cid, {
+                    'proto_id': proto.id, 'compare_id': cid, 'status': 'failed',
+                    'progress': '比对失败', 'error': str(e),
+                    'created_at': timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M:%S'),
+                    'items': [], 'new_pages': [], 'warnings': [],
+                    'zero_model_calls': True,
+                })
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            close_old_connections()
+
+    threading.Thread(target=job, daemon=True).start()
+    return Response({
+        'compare_id': cid, 'status': 'running',
+        'message': f'已提交比对：正在轻量重读当前需求链接（零模型调用），仅比对勾选的 {len(page_ids)} 张画布。',
+    })
+
+
+@api_view(['POST'])
+def modao_apply_page_replacements(request, pk):
+    """人工确认后按三类差异同步画布（2026-12-03）。
+
+    比对结果天然有三类差异，这里一次提交、按顺序执行：
+      1. ``delete_page_ids``：新原型里已找不到的画布 → 走「删除画布」
+         （含 fused 需求、需求摘要段、任务级聚合旧条目、澄清独占项等清理）；
+      2. ``add_page_nos``：新原型里新增、库里没有的画布 → 建 ModaoPage 行 +
+         extracted_json 条目（不调模型，产物由用户后续重跑）；
+      3. ``page_ids`` + ``mapping``：内容有变化的画布 → 局部替换（清该画布旧产物）。
+    三类互不依赖，可任意组合；其余画布一律不动。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+
+    cid = str(request.data.get('compare_id') or '')
+    data = read_compare_status(proto.uuid, cid)
+    if not data or data.get('proto_id') != proto.id:
+        return Response({'detail': '比对结果不存在或已失效（超过 2 小时），请重新比对'},
+                        status=http_status.HTTP_404_NOT_FOUND)
+    if data.get('status') != 'done':
+        return Response({'detail': '比对尚未完成，请稍后再试'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+
+    def _int_list(key):
+        try:
+            return [int(x) for x in (request.data.get(key) or [])]
+        except (TypeError, ValueError):
+            raise ValueError(f'{key} 必须是整数数组')
+
+    try:
+        page_ids = _int_list('page_ids')
+        delete_ids = _int_list('delete_page_ids')
+        add_nos = _int_list('add_page_nos')
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    if not (page_ids or delete_ids or add_nos):
+        return Response({'detail': '没有勾选任何要同步的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+
+    valid_ids = set(proto.pages.filter(id__in=page_ids + delete_ids).values_list('id', flat=True))
+    if request.data.get('page_ids') and not [x for x in page_ids if x in valid_ids]:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if request.data.get('delete_page_ids') and not [x for x in delete_ids if x in valid_ids]:
+        return Response({'detail': '勾选要删除的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    page_ids = [x for x in page_ids if x in valid_ids]
+    delete_ids = [x for x in delete_ids if x in valid_ids]
+    mapping = request.data.get('mapping') or {}
+    if not isinstance(mapping, dict):
+        mapping = {}
+
+    # 与生成阶段互斥：同步会写行并补 OCR，用画布级锁防止与正在跑的线程互相覆盖；
+    # 只新增（没有命中任何现存行）时退化为任务级锁，避免与生成线程同时改 extracted_json。
+    # verb='同步'：该入口没有「强制重跑」勾选项，409 文案不能引导用户去找它
+    lock_ids = sorted(set(page_ids) | set(delete_ids))
+    lock_keys, err = _lock_run_or_409(request, proto, 'replace-pages', lock_ids, verb='同步')
+    if err is not None:
+        return err
+    try:
+        out = {'replaced': 0, 'deleted': 0, 'added': 0, 'skipped': [], 'messages': []}
+        if delete_ids:
+            d = delete_pages_for_proto(proto, delete_ids)
+            out['deleted'] = d.get('deleted', 0)
+            out['messages'].append(d.get('detail', ''))
+        if add_nos:
+            a = add_pages_for_proto(proto, data, add_nos)
+            created = a.get('created') or []
+            out['added'] = len(created)
+            out['skipped'].extend(a.get('skipped') or [])
+            if created:
+                out['messages'].append(
+                    '新增 %d 张画布（%s）' % (len(created), '、'.join(
+                        f'P{c["page_no"]} {c["page_name"]}' for c in created)))
+        if page_ids:
+            from apps.requirement_analysis.models import AIModelConfig
+            vision_cfg = (AIModelConfig.objects.filter(role='writer_vision_ocr', is_active=True).first()
+                          or AIModelConfig.objects.filter(role='writer_vision', is_active=True).first())
+            r = apply_replacements_for_proto(
+                proto, data, page_ids, mapping=mapping, vision_config=vision_cfg)
+            out['replaced'] = r.get('updated', 0)
+            out['skipped'].extend(r.get('skipped') or [])
+            out['messages'].append(r.get('message', ''))
+        out['message'] = '；'.join(x for x in out['messages'] if x)
+        return Response(out)
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f'[画布同步] 失败: {e}\n{traceback.format_exc()[:1500]}')
+        return Response({'detail': f'同步失败：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        _release_runs(lock_keys)
+
+
+@api_view(['POST'])
+def modao_delete_pages(request, pk):
+    """按 id 删除画布（产品已从原型删掉的画布），并同步清洗读取产物。
+
+    只删指定画布行 + extracted_json.pages 对应条目；其余画布、
+    任务级全局产物（需求摘要/澄清/用例/冒烟/阶段确认）一律不动。
+    前端必须二次确认，操作不可逆。
+    """
+    proto = get_object_or_404(ModaoPrototype, pk=pk)
+    if not _user_can_access_proto(request.user, proto):
+        return Response({'detail': '无权操作该任务'}, status=http_status.HTTP_403_FORBIDDEN)
+    try:
+        page_ids = [int(x) for x in (request.data.get('page_ids') or [])]
+    except (TypeError, ValueError):
+        return Response({'detail': 'page_ids 必须是整数数组'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    if not page_ids:
+        return Response({'detail': '没有勾选要删除的画布'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+    valid_ids = set(proto.pages.filter(id__in=page_ids).values_list('id', flat=True))
+    page_ids = [x for x in page_ids if x in valid_ids]
+    if not page_ids:
+        return Response({'detail': '勾选的画布不属于该任务'},
+                        status=http_status.HTTP_400_BAD_REQUEST)
+
+    # 与生成/替换互斥：避免删行时另一个线程正在写同一批画布
+    # verb='删除'：该入口没有「强制重跑」勾选项，409 文案不能引导用户去找它
+    lock_keys, err = _lock_run_or_409(request, proto, 'delete-pages', page_ids, verb='删除')
+    if err is not None:
+        return err
+    try:
+        return Response(delete_pages_for_proto(proto, page_ids))
+    except ValueError as e:
+        return Response({'detail': str(e)}, status=http_status.HTTP_400_BAD_REQUEST)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f'[删除画布] 失败: {e}\n{traceback.format_exc()[:1500]}')
+        return Response({'detail': f'删除失败：{e}'},
+                        status=http_status.HTTP_500_INTERNAL_SERVER_ERROR)
+    finally:
+        _release_runs(lock_keys)
+
 
