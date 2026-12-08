@@ -2,7 +2,82 @@
   <div class="page-container">
     <div class="page-header">
       <div>
-        <h1 class="page-title">历史缺陷复盘</h1>
+        <div class="title-row">
+          <h1 class="page-title">历史缺陷复盘</h1>
+          <!-- 功能说明入口：小问号，点击展开操作说明（内容见下方 el-popover） -->
+          <el-popover
+            v-model:visible="helpVisible"
+            placement="right-start"
+            :width="460"
+            trigger="click"
+            popper-class="defect-help-popper"
+          >
+            <template #reference>
+              <el-icon class="title-help" title="查看功能说明与使用方式">
+                <QuestionFilled />
+              </el-icon>
+            </template>
+            <div class="help-body">
+              <div class="help-title">历史缺陷复盘说明</div>
+
+              <div class="help-sec">一、它做什么</div>
+              <div class="help-p">
+                直连禅道只读数据库，把项目历史已闭环缺陷按「功能域 × 易漏维度」
+                聚合成可执行的<strong>测试点</strong>。产物是测试点，不是缺陷清单；
+                全程纯规则计算，不调用大模型。
+              </div>
+
+              <div class="help-sec">二、操作步骤</div>
+              <div class="help-p">
+                1. 左侧选择<strong>禅道配置</strong>（需已配置数据库连接，可点「测试连接」自检）；<br />
+                2. 选择<strong>禅道产品</strong>（下拉里带「N 条缺陷」提示，0 条的产品会提前告警）；<br />
+                3. 选择<strong>关联项目</strong>（测试点归属，必填）；<br />
+                4. 可选：填缺陷起止日期、是否排除界面优化类；<br />
+                5. 点<strong>开始复盘</strong>，后台线程读取，状态 running → success 自动刷新。
+              </div>
+
+              <div class="help-sec">三、纳入哪些缺陷（口径）</div>
+              <div class="help-p">
+                仅统计<strong>已闭环</strong>缺陷（status∈resolved/closed）；解决方案默认全收
+                （含「外部原因」「设计如此」，它们常是真实产品问题）；
+                界面优化类默认纳入并单独成「界面表现」域。
+                报告顶部有「数量漏斗」，逐步展示 禅道全部 → 剔除已删除 → 已闭环 → 类型过滤 → 纳入复盘 的每一步。
+              </div>
+
+              <div class="help-sec">四、怎么用到用例生成</div>
+              <div class="help-p">
+                两个入口：<br />
+                · AI 用例生成首页的<strong>「历史缺陷测试点」卡片</strong>；<br />
+                · 生成确认弹窗里的<strong>「历史缺陷测试点」下拉</strong>。<br />
+                不选 = 不注入，行为与未上线该功能时完全一致。选中后生成时按<strong>本次需求文本</strong>
+                二次筛选：只注入命中功能域 / 变更意图的测试点；完全不相关（如「仅调整后端日志格式」）
+                时严格模式直接不注入，并在生成结果里给出原因。详略档位默认按改动规模自动选择。
+              </div>
+
+              <div class="help-sec">五、怎么自查</div>
+              <div class="help-p">
+                · 报告页「预览注入内容」：看这份报告能提供什么、大概多少 tokens；<br />
+                · 报告页「使用记录」：反查这份报告被哪些任务用过、各注入几条；<br />
+                · 生成结果页「历史缺陷测试点」面板：本次实际注入的条目快照。
+              </div>
+
+              <div class="help-sec">六、常见问题</div>
+              <div class="help-p">
+                · 报告显示「无数据」：看 error_message —— 会说明是该产品无有效缺陷，
+                还是时间范围过窄（并给出真实时间跨度）；<br />
+                · 测试点太少：历史缺陷分散在细粒度域，单维度不足 2 条不成点，
+                可放宽时间范围或重建覆盖更大范围的报告；<br />
+                · 测试点可人工编辑/勾选，勾选后注入只取勾选的那些。
+              </div>
+
+              <div class="help-foot">
+                <el-button link type="primary" size="small" @click="openFullDoc">
+                  查看完整操作文档 →
+                </el-button>
+              </div>
+            </div>
+          </el-popover>
+        </div>
         <div class="page-sub">
           整合项目历史有效缺陷，提炼为测试点，供新版本迭代生成更精准的用例
         </div>
@@ -589,6 +664,7 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import dayjs from 'dayjs'
 import api from '@/utils/api'
@@ -605,6 +681,17 @@ import {
   previewDefectReviewPrompt,
   selectDefectReviewTestpoints,
 } from '@/api/zentao'
+
+const router = useRouter()
+
+// 功能说明浮层（标题旁的小问号）开关
+const helpVisible = ref(false)
+
+// 浮层只放精简版，完整文档在帮助中心（/help?doc=defect-review）
+function openFullDoc() {
+  helpVisible.value = false
+  router.push({ path: '/help', query: { doc: 'defect-review' } })
+}
 
 const configs = ref([])
 const projects = ref([])
@@ -1089,10 +1176,52 @@ onMounted(() => {
   align-items: flex-start;
   margin-bottom: 16px;
 }
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .page-title {
   font-size: 20px;
   font-weight: 600;
   margin: 0;
+}
+/* 标题旁的功能说明入口：小问号，点击展开说明浮层 */
+.title-help {
+  font-size: 17px;
+  color: #909399;
+  cursor: pointer;
+  transition: color 0.2s;
+}
+.title-help:hover {
+  color: #409eff;
+}
+.help-body {
+  max-height: 62vh;
+  overflow-y: auto;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #303133;
+}
+.help-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.help-sec {
+  margin-top: 10px;
+  font-weight: 600;
+  color: #409eff;
+}
+.help-p {
+  margin-top: 2px;
+  color: #606266;
+}
+.help-foot {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #ebeef5;
+  text-align: right;
 }
 .page-sub {
   font-size: 12px;

@@ -311,6 +311,12 @@
               <span>AI评测师配置</span>
             </el-menu-item>
           </template>
+
+          <!-- 全局：帮助中心（操作文档合集，含历史缺陷复盘等使用说明） -->
+          <el-menu-item index="/help">
+            <el-icon><Reading /></el-icon>
+            <span>帮助中心</span>
+          </el-menu-item>
         </el-menu>
       </el-aside>
 
@@ -332,6 +338,12 @@
               </el-breadcrumb>
             </div>
             <div class="header-right">
+              <!-- 帮助中心入口：操作文档合集（含历史缺陷复盘等使用说明） -->
+              <el-tooltip content="帮助中心 · 操作文档" placement="bottom">
+                <el-icon class="help-entry" @click="router.push('/help')">
+                  <Reading />
+                </el-icon>
+              </el-tooltip>
               <el-dropdown @command="handleCommand">
                 <span class="user-info">
                   <el-avatar :size="32" :src="userStore.user?.avatar" />
@@ -618,6 +630,24 @@ const handleCommand = (command) => {
     
     :deep(.el-breadcrumb) {
       font-size: 14px;
+    }
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  // 帮助中心入口图标
+  .help-entry {
+    font-size: 18px;
+    color: #606266;
+    cursor: pointer;
+    transition: color 0.2s;
+
+    &:hover {
+      color: #409eff;
     }
   }
 
