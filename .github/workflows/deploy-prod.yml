@@ -1,14 +1,18 @@
 name: Deploy Production
 
 # 轻量自建部署：本机 GitHub Actions self-hosted runner 收到 main 分支 push 后，
-# 按改动类型执行最小代价的部署（后端重建镜像约 30 秒，前端镜像内部自己 npm build）。
+# 按改动类型执行最小代价的部署（后端重建镜像约 2 秒，前端镜像内部自己 npm build）。
 # 详细动作见 scripts/deploy_prod.ps1。
 #
 # 前置条件（一次性）：
 #   1. 在 GitHub 仓库 Settings -> Actions -> Runners 新建 self-hosted runner（Windows），
 #      注册时额外给一个自定义标签 testhub-prod（下方 runs-on 依赖它）。
-#   2. 该 runner 以服务方式常驻（runner 目录下 ./svc.sh install && ./svc.sh start 的 Windows 等价：
-#      .\config.cmd 时选择 "run as service"），否则机器重启后不会自动上线。
+#   2. 该 runner 以服务方式常驻（runner 目录下 svc.cmd install/start），否则机器重启后不会上线。
+#
+# ⚠️ run 块内禁止出现中文：GitHub 把 run 内容写成 UTF-8 无 BOM 的临时 .ps1，
+#    Windows PowerShell 5.1 会按 ANSI(GBK) 解码，中文字符会破坏语法（实测
+#    "The string is missing the terminator"，job 0.5 秒即失败）。
+#    因此脚本调用一律走带 BOM 的仓库文件（powershell -File ./scripts/xxx.ps1）。
 
 on:
   push:
@@ -40,18 +44,16 @@ jobs:
         id: skip
         shell: powershell
         env:
-          # 必须走环境变量：commit message 含多行 body（中文+换行），
-          # 直接内联 "${{ github.event.head_commit.message }}" 会把换行注入脚本导致语法错误。
+          # 必须走环境变量：commit message 含多行 body，直接内联会把换行注入脚本导致语法错误。
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           $msg = $env:COMMIT_MSG
           if ($msg -match '\[skip deploy\]') {
-            Write-Host "提交信息包含 [skip deploy]，跳过部署"
+            Write-Host 'commit message contains [skip deploy], skipping deploy'
             $v = 'true'
           } else {
             $v = 'false'
           }
-          # 5.1 的 Out-File -Encoding utf8 会写 BOM，GITHUB_OUTPUT 用 ASCII 更稳
           Add-Content -Path $env:GITHUB_OUTPUT -Value "skip=$v" -Encoding ASCII
 
       - name: Checkout
@@ -72,16 +74,16 @@ jobs:
             $files = @(git diff --name-only $before $after)
           }
           if (-not $files -or $files.Count -eq 0) {
-            # 新分支/首次推送：回退成该提交自身的文件清单
             $files = @(git show --name-only --pretty=format: $after)
           }
           $files = @($files | Where-Object { $_ -and $_.Trim() -ne '' })
-          # 5.1 的 Set-Content -Encoding utf8 会带 BOM，首行路径会带上 \ufeff 导致改动判定漏文件
+          # UTF8 without BOM: 5.1 Set-Content -Encoding utf8 would prepend BOM,
+          # and the leading \uFEFF makes the first path unmatchable.
           [System.IO.File]::WriteAllText(
             (Join-Path (Get-Location) 'changed.txt'),
             ($files -join "`r`n"),
             (New-Object System.Text.UTF8Encoding($false)))
-          Write-Host "改动文件（$($files.Count) 个）："
+          Write-Host "changed files ($($files.Count)):"
           $files | ForEach-Object { Write-Host "  $_" }
 
       - name: 执行部署
@@ -90,8 +92,8 @@ jobs:
         run: |
           $scope = "${{ github.event.inputs.scope }}"
           if ([string]::IsNullOrWhiteSpace($scope)) { $scope = 'auto' }
-          Write-Host "部署范围：$scope"
-          # CI 无法交互确认：显式 -Force 跳过「运行中任务」确认（脚本仍会把被中断的任务打印出来）
+          Write-Host "deploy scope: $scope"
+          # CI 无法交互确认：-Force 跳过「运行中任务」确认（脚本仍会打印被中断的任务）
           switch ($scope) {
             'backend'  { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -Force }
             'frontend' { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -FrontendOnly -Force }
@@ -99,15 +101,15 @@ jobs:
             'hotpatch' { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -HotPatch -Force }
             default    { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -ChangedFilesFile changed.txt -Force }
           }
-          if ($LASTEXITCODE -ne 0) { throw "部署脚本失败，退出码 $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "deploy script failed with exit code $LASTEXITCODE" }
 
       - name: 产出现状摘要
         if: always() && steps.skip.outputs.skip != 'true'
         shell: powershell
         run: |
-          Write-Host "==== 生产容器状态 ===="
+          Write-Host '==== production containers ===='
           docker ps --format '{{.Names}} | {{.Status}} | {{.Image}}'
-          Write-Host "==== 后端最近日志 ===="
+          Write-Host '==== backend log tail ===='
           docker logs --tail 20 testhub-backend 2>&1
-          Write-Host "==== 前端最近日志 ===="
+          Write-Host '==== frontend log tail ===='
           docker logs --tail 10 testhub-frontend 2>&1
