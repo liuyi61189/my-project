@@ -38,7 +38,7 @@ jobs:
     steps:
       - name: 跳过标记检查
         id: skip
-        shell: pwsh
+        shell: powershell
         run: |
           $msg = "${{ github.event.head_commit.message }}"
           if ($msg -match '\[skip deploy\]') {
@@ -57,7 +57,7 @@ jobs:
       - name: 计算本次改动文件
         if: steps.skip.outputs.skip != 'true'
         id: diff
-        shell: pwsh
+        shell: powershell
         run: |
           $before = "${{ github.event.before }}"
           $after = "${{ github.sha }}"
@@ -76,24 +76,24 @@ jobs:
 
       - name: 执行部署
         if: steps.skip.outputs.skip != 'true'
-        shell: pwsh
+        shell: powershell
         run: |
           $scope = "${{ github.event.inputs.scope }}"
           if ([string]::IsNullOrWhiteSpace($scope)) { $scope = 'auto' }
           Write-Host "部署范围：$scope"
           # CI 无法交互确认：显式 -Force 跳过「运行中任务」确认（脚本仍会把被中断的任务打印出来）
           switch ($scope) {
-            'backend'  { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -Force }
-            'frontend' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -FrontendOnly -Force }
-            'all'      { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -All -Force }
-            'hotpatch' { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -HotPatch -Force }
-            default    { pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -ChangedFilesFile changed.txt -Force }
+            'backend'  { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -Force }
+            'frontend' { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -FrontendOnly -Force }
+            'all'      { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -All -Force }
+            'hotpatch' { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -BackendOnly -HotPatch -Force }
+            default    { powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/deploy_prod.ps1 -ChangedFilesFile changed.txt -Force }
           }
           if ($LASTEXITCODE -ne 0) { throw "部署脚本失败，退出码 $LASTEXITCODE" }
 
       - name: 产出现状摘要
         if: always() && steps.skip.outputs.skip != 'true'
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "==== 生产容器状态 ===="
           docker ps --format '{{.Names}} | {{.Status}} | {{.Image}}'
