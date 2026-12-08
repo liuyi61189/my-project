@@ -39,14 +39,20 @@ jobs:
       - name: 跳过标记检查
         id: skip
         shell: powershell
+        env:
+          # 必须走环境变量：commit message 含多行 body（中文+换行），
+          # 直接内联 "${{ github.event.head_commit.message }}" 会把换行注入脚本导致语法错误。
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
-          $msg = "${{ github.event.head_commit.message }}"
+          $msg = $env:COMMIT_MSG
           if ($msg -match '\[skip deploy\]') {
             Write-Host "提交信息包含 [skip deploy]，跳过部署"
-            "skip=true" >> $env:GITHUB_OUTPUT
+            $v = 'true'
           } else {
-            "skip=false" >> $env:GITHUB_OUTPUT
+            $v = 'false'
           }
+          # 5.1 的 Out-File -Encoding utf8 会写 BOM，GITHUB_OUTPUT 用 ASCII 更稳
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "skip=$v" -Encoding ASCII
 
       - name: Checkout
         if: steps.skip.outputs.skip != 'true'
@@ -70,7 +76,11 @@ jobs:
             $files = @(git show --name-only --pretty=format: $after)
           }
           $files = @($files | Where-Object { $_ -and $_.Trim() -ne '' })
-          Set-Content -Path changed.txt -Value ($files -join "`n") -Encoding utf8
+          # 5.1 的 Set-Content -Encoding utf8 会带 BOM，首行路径会带上 \ufeff 导致改动判定漏文件
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) 'changed.txt'),
+            ($files -join "`r`n"),
+            (New-Object System.Text.UTF8Encoding($false)))
           Write-Host "改动文件（$($files.Count) 个）："
           $files | ForEach-Object { Write-Host "  $_" }
 

@@ -180,10 +180,17 @@ foreach ($f in @('Dockerfile.backend', 'Dockerfile.frontend')) {
 # ---------- 1. 计算需要部署哪些部分 ----------
 if ($ChangedFilesFile) {
     if (-not (Test-Path $ChangedFilesFile)) { throw "改动清单文件不存在：$ChangedFilesFile" }
-    $ChangedFiles = @(Get-Content $ChangedFilesFile | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+    # Windows PowerShell 5.1 的 Set-Content -Encoding utf8 / Out-File 会写 BOM，
+    # CI 产物首行可能带 \ufeff 让首个路径匹配失败（等于漏掉一个改动文件）。这里统一剥掉。
+    $ChangedFiles = @(Get-Content $ChangedFilesFile |
+        ForEach-Object { $_.Trim().TrimStart([char]0xFEFF) } |
+        Where-Object { $_ -ne '' })
 }
 # `powershell -File xxx.ps1 -ChangedFiles a,b` 会把 "a,b" 当成一个字符串传进来，这里统一拆开
-$ChangedFiles = @($ChangedFiles | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+$ChangedFiles = @($ChangedFiles |
+    ForEach-Object { $_ -split ',' } |
+    ForEach-Object { $_.Trim().TrimStart([char]0xFEFF) } |
+    Where-Object { $_ -ne '' })
 
 $needBackend = [bool]($All -or $BackendOnly)
 $needFrontend = [bool]($All -or $FrontendOnly)
