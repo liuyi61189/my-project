@@ -1696,6 +1696,75 @@ EDITABLE_FIELDS = {
 }
 
 
+def _as_dict_list(raw):
+    """把 JSON 文本解析为 dict 列表；失败返回 []（澄清清单是人工可编辑的自由文本）。"""
+    try:
+        v = json.loads(raw or '')
+    except Exception:
+        return []
+    return [it for it in v if isinstance(it, dict)] if isinstance(v, list) else []
+
+
+def _clarify_key_of(item):
+    """澄清项匹配键：(location, issue/suggested_question)。"""
+    return (
+        str(item.get('location') or '').strip(),
+        str(item.get('issue') or item.get('suggested_question') or '').strip(),
+    )
+
+
+def _apply_clarify_resolutions(items, resolutions):
+    """按 (location, issue) 把人工结论回填进澄清项列表（就地修改），返回是否有变化。
+
+    与「已有 resolution 的条目不覆盖」保持一致：AI 问题可以刷新，人工结论优先。
+    """
+    if not isinstance(items, list) or not resolutions:
+        return False
+    changed = False
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get('resolution') or '').strip():
+            continue
+        r = resolutions.get(_clarify_key_of(it))
+        if r:
+            it['resolution'] = r
+            changed = True
+    return changed
+
+
+def _sync_clarify_resolutions_to_pages(proto, old_log, new_log):
+    """把任务级澄清清单里的人工结论，按 (location, issue) 回填到各画布 page_clarification。
+
+    2026-12-08 修复：旧实现只在 ``page_clarification == old_log``（整串相等）时同步，
+    而任务级 ``clarification_log`` 是多画布 ``page_clarification`` 的**去重并集**，
+    多画布任务下永远不相等 → 画布级从未拿到人工结论，于是「逐画布生成测试点」
+    读 ``page.page_clarification`` 时 resolution 全空，人工结论等于白填。
+    返回被更新的画布数。
+    """
+    # ① 同源场景（单画布，或任务级与画布级文本一致）：整体替换，保持旧行为
+    proto.pages.filter(page_clarification=old_log).update(page_clarification=new_log)
+    # ② 并集场景：逐条回填 resolution，画布自身其它字段原样保留
+    resolutions = {}
+    for it in _as_dict_list(new_log):
+        r = str(it.get('resolution') or it.get('answer') or '').strip()
+        if r:
+            resolutions[_clarify_key_of(it)] = r
+    if not resolutions:
+        return 0
+    touched = 0
+    for pg in proto.pages.exclude(page_clarification='').exclude(page_clarification__isnull=True):
+        items = _as_dict_list(pg.page_clarification or '')
+        if not items:
+            continue
+        changed = _apply_clarify_resolutions(items, resolutions)
+        if changed:
+            pg.page_clarification = json.dumps(items, ensure_ascii=False, indent=2)
+            pg.save(update_fields=['page_clarification'])
+            touched += 1
+    return touched
+
+
 @api_view(['PATCH'])
 def modao_edit(request, pk):
     """保存人工对某阶段产物的修改（写回对应字段）。"""
@@ -1707,9 +1776,12 @@ def modao_edit(request, pk):
     old = getattr(proto, field, '') or ''
     setattr(proto, field, value)
     proto.save(update_fields=[field])
-    # 若修改/删除了阶段2全局澄清清单，且某些画布的 page_clarification 与旧全局一致，同步更新对应画布
+    # 若修改/删除了阶段2全局澄清清单，同步回各画布 page_clarification：
+    # 同源时整体替换；多画布并集时按 (location, issue) 回填人工结论。
     if field == 'clarification_log' and old:
-        proto.pages.filter(page_clarification=old).update(page_clarification=value)
+        _synced = _sync_clarify_resolutions_to_pages(proto, old, value)
+        if _synced:
+            logger.info('澄清结论已回填到 %d 个画布的 page_clarification', _synced)
     # 若修改/删除了阶段3全局合并测试点，把已删除的测试点从各画布的 page_testpoints_json 中同步移除
     elif field == 'final_testpoints_json' and value:
         try:

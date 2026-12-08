@@ -158,7 +158,8 @@ MEDIA_ROOT = os.environ.get('MEDIA_ROOT', 'media')
 DEDUP_THRESHOLD = 0.80  # 余弦相似度阈值（中文需求语义去重，优化后降低避免漏网）
 
 # 产物元数据版本：改动提示词/解析逻辑时同步更新，用于线上结果差异归因。
-MODAO_DESIGN_PROMPT_VERSION = '2026-11-16'
+# 2026-12-08：测试点/用例生成开始注入「已确认澄清结论」，p2 提示词硬约束 12 增加例外。
+MODAO_DESIGN_PROMPT_VERSION = '2026-12-08'
 
 # ---------- 模型额度类错误的显式识别（2026-11-24）----------
 # 402 余额不足属于**硬错误且不可自愈**：旧行为是每个模块各自 try/except 打印一行就继续，
@@ -180,6 +181,11 @@ def _quota_error_message(err) -> str:
 
 
 # ---------- 解析工具 ----------
+# 最近一次 YAML 解析失败的原始错误（含 yaml 自己的「第几行第几列」提示）。
+# 目的：阶段解析失败时把真实原因一起写进任务错误提示，而不是只报「YAML 非法」让人猜。
+_LAST_YAML_ERROR = ''
+
+
 def _extract_block(content: str, lang: str = None) -> str:
     """从 LLM 输出中提取首个 ```lang 代码块。宽松兼容：
     - 标记后不紧跟换行（如 ` ```json{...} `）
@@ -274,6 +280,15 @@ def _repair_yaml_text(text: str) -> str:
                 body = body[:-1]
             fixed = body.replace(q, '\u201c' if q == '"' else '\u2018')
             out.append(m2.group(1) + q + fixed + q)
+            continue
+        # 值本身是一个孤立的 `-`（如 `训练部位: -`，模型想表达"空/无"）：
+        # YAML 会把 `-` 当序列项指示符，直接抛 ScannerError
+        # 「sequence entries are not allowed here」，整份文档解析失败、所有模块被丢弃。
+        # 2026-12-07 proto=114 实测即此因（阶段1 直接报"模块拆分结果解析失败"）。
+        # 修法：把孤立的 `-` 换成空字符串，保留键（下游按空值处理，不丢字段）。
+        m3 = _re.match(r'^(\s*(?:-\s+)?[^\s:#][^:]*:\s*)-\s*$', line)
+        if m3:
+            out.append(m3.group(1) + "''")
             continue
         out.append(line)
     return '\n'.join(out)
@@ -387,9 +402,12 @@ def _parse_yaml_docs(text: str):
 
 
 def _parse_yaml(text: str):
+    global _LAST_YAML_ERROR
     try:
         import yaml
-        return yaml.safe_load(text)
+        result = yaml.safe_load(text)
+        _LAST_YAML_ERROR = ''
+        return result
     except Exception as e:
         # 容错一：外层代码围栏（落库内容带 ```yaml 时会导致整份解析失败）
         stripped = _strip_yaml_fence(text or '')
@@ -398,11 +416,12 @@ def _parse_yaml(text: str):
                 import yaml
                 result = yaml.safe_load(stripped)
                 if result is not None:
+                    _LAST_YAML_ERROR = ''
                     logger.warning('YAML 外层代码围栏已自动剥离后解析成功')
                     return result
             except Exception:
                 pass
-        # 容错二：修复「引号半包裹 / 引号内嵌引号」坏行后重试
+        # 容错二：修复「引号半包裹 / 引号内嵌引号 / 孤立 - 值」坏行后重试
         # （基于剥完围栏的文本修，避免围栏行干扰；两者都不需要时返回原文）
         base = stripped if stripped != (text or '') else (text or '')
         try:
@@ -411,10 +430,12 @@ def _parse_yaml(text: str):
             if repaired != base:
                 result = yaml.safe_load(repaired)
                 if result is not None:
-                    logger.warning('YAML 引号坏行已自动修复后解析成功')
+                    _LAST_YAML_ERROR = ''
+                    logger.warning('YAML 坏行（引号/孤立 - 值）已自动修复后解析成功')
                     return result
-        except Exception:
-            pass
+        except Exception as repair_err:
+            e = repair_err
+        _LAST_YAML_ERROR = f'{type(e).__name__}: {e}'[:300]
         logger.warning(f'YAML 解析失败: {e}')
         return None
 
@@ -3769,10 +3790,29 @@ class ModaoWorkflow:
             page.save(update_fields=['current_stage', 'stage_status', 'work_log', 'error_message'])
             return {'error': 'invalid_json'}
         items = [x for x in items if isinstance(x, dict)]
+        # 人工已填结论不得被重跑冲掉（2026-12-08）：LLM 只重新产出「问题」，
+        # 旧实现直接覆盖 page_clarification → 用户填过的 resolution 全部丢失。
+        # 按 (location, issue) 把旧结论继承到新条目上，AI 侧只刷新问题描述。
+        prev_res = {}
+        for _old in self._clarify_items_of(page):
+            _r = str(_old.get('resolution') or _old.get('answer') or '').strip()
+            if _r:
+                prev_res[self._clarify_key(_old)] = _r
+        kept_res = 0
+        if prev_res:
+            for it in items:
+                if str(it.get('resolution') or '').strip():
+                    continue
+                _r = prev_res.get(self._clarify_key(it))
+                if _r:
+                    it['resolution'] = _r
+                    kept_res += 1
         invalid = 0
         for it in items:
             it['evidence_valid'] = _validate_evidence(it.get('evidence'), source or scope_text)
             invalid += 0 if it['evidence_valid'] else 1
+        if kept_res:
+            self._log(f'  [P{page.page_no} {page.page_name}] 已保留 {kept_res} 条人工澄清结论（重跑不覆盖）')
         if invalid:
             self._log(f'  [P{page.page_no} {page.page_name}] 澄清证据校验：'
                       f'{invalid}/{len(items)} 项未能在本画布原文中定位（标记 evidence_valid=false）')
@@ -3931,15 +3971,16 @@ class ModaoWorkflow:
         return json.dumps(merged, ensure_ascii=False)
 
     @staticmethod
-    def _clarify_resolutions_text(raw: str) -> str:
-        """把澄清清单里人工填写的结论抽成「位置：结论」清单（阶段3 兜底输入用）。
+    def _clarify_items_from_text(raw: str):
+        """解析澄清清单文本为条目列表。
 
         兼容纯 JSON / ```json 代码块 / 首个 [...] 片段三种写法（与前端同一套策略）。
+        解析失败一律返回 []，绝不抛异常（澄清清单是人工可编辑的自由文本）。
         """
         import re as _re
         text = (raw or '').strip()
         if not text:
-            return ''
+            return []
         data = None
         try:
             data = json.loads(text)
@@ -3960,16 +4001,113 @@ class ModaoWorkflow:
                 except Exception:
                     data = None
         if not isinstance(data, list):
-            return ''
+            return []
+        return [it for it in data if isinstance(it, dict)]
+
+    @staticmethod
+    def _clarify_key(item):
+        """澄清项去重/回填键：(location, issue/suggested_question)。"""
+        if not isinstance(item, dict):
+            return ('', '')
+        return (
+            str(item.get('location') or '').strip(),
+            str(item.get('issue') or item.get('suggested_question') or '').strip(),
+        )
+
+    @classmethod
+    def _clarify_resolutions_text(cls, raw: str) -> str:
+        """把澄清清单里人工填写的结论抽成「位置：结论」清单（送模型用）。"""
         lines = []
-        for it in data:
-            if not isinstance(it, dict):
-                continue
+        for it in cls._clarify_items_from_text(raw):
             r = str(it.get('resolution') or it.get('answer') or '').strip()
             if not r:
                 continue
             lines.append(f"- {it.get('location') or it.get('type') or '待确认项'}：{r}")
         return '\n'.join(lines)
+
+    @staticmethod
+    def _pci_ids_from_json(*raws):
+        """从 pci_json 文本解析出 (存在的 PCI id 集合, 已有结论的 PCI id 集合)。"""
+        items = []
+        for raw in raws:
+            text = (raw or '').strip()
+            if not text:
+                continue
+            try:
+                obj = json.loads(text)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                part = obj.get('pci_list') or (obj.get('data') or {}).get('pci_list') or []
+            elif isinstance(obj, list):
+                part = obj
+            else:
+                part = []
+            # 合并所有来源：known 越大越保守，避免把仍存在、未答复的 PCI 误判为「悬空」。
+            if part:
+                items.extend(part)
+        known, answered = set(), set()
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get('id') or '').strip()
+            if not pid:
+                continue
+            known.add(pid)
+            for k in ('resolution', 'answer', 'conclusion', 'reply'):
+                if str(it.get(k) or '').strip():
+                    answered.add(pid)
+                    break
+        return known, answered
+
+    @classmethod
+    def _release_stale_blocked(cls, test_points, known_pci, answered_pci):
+        """解除「阻塞依据已消失」的 blocked 测试点（原地修改），返回 [(tp, 原因)]。
+
+        2026-12-08 线上问题：澄清结论已答 → P6 按指令不再产出对应 PCI（pci_json 甚至为空），
+        但 P2/P7 仍可能留下 ``status=blocked`` + ``blocked_by=PCI-001`` 的标记。
+        P3 又无条件跳过 blocked，于是**内容已按结论写好**的测试点被静默丢掉，用例比测试点少一条，
+        而那个 PCI-001 永远不会存在，用户也无从「填完 PCI 结论后重跑」恢复（悬空引用）。
+        """
+        released = []
+        for tp in test_points or []:
+            if not isinstance(tp, dict):
+                continue
+            if str(tp.get('status') or '').strip().lower() != 'blocked':
+                continue
+            by = str(tp.get('blocked_by') or '').strip()
+            if not by:
+                tp['status'] = 'active'
+                released.append((tp, 'blocked 但无 blocked_by 依据'))
+            elif by not in known_pci:
+                tp['status'] = 'active'
+                tp['blocked_by'] = ''
+                released.append((tp, f'阻塞依据 {by} 已不存在（P6 已按澄清结论抑制该提问）'))
+            elif by in answered_pci:
+                tp['status'] = 'active'
+                tp['blocked_by'] = ''
+                released.append((tp, f'阻塞依据 {by} 已有确认结论'))
+        return released
+
+    @classmethod
+    def _clarify_confirmed_hint(cls, raw: str) -> str:
+        """生成「已确认澄清结论」提示段，供测试点/用例生成直接消费。
+
+        2026-12-08 修复背景：澄清结论过去只用于「无结构化摘要兜底」与「P6 抑制重复提问」，
+        P2 测试点正常路径完全看不到它 → 测试点写出「待 PCI 细化」占位；
+        而 P6 又因同一批结论被禁止再提问，问题永远无人确认（死结）。
+        """
+        resolved = cls._clarify_resolutions_text(raw)
+        if not resolved:
+            return ''
+        return (
+            '\n\n【已确认澄清结论（产品已拍板，视为确定需求事实）】\n'
+            + resolved
+            + '\n\n要求：涉及上述问题的测试点/用例必须直接按结论给出具体可观测判据'
+              '（元素出现/消失、文案原文、跳转目标、接口字段、数据变化）；'
+              '这些问题已经确认，**禁止再输出**「待确认 / 待 PCI 细化 / 原文未定义」等占位表述，'
+              '也不要再为它们生成新的 PCI 提问。只有结论未覆盖的子问题才可按待确认处理。'
+        )
 
     def _merge_page_testcases(self) -> tuple:
         """合并所有已有 page_testcases_json 的画布为全局 testcases/smoke 视图。"""
@@ -4329,6 +4467,14 @@ class ModaoWorkflow:
             )
             summary_is_fallback = True
             self._log(f'{scope_label} 未生成结构化摘要，已用「原文+澄清结论」兜底（建议先运行①结构化，模块拆分更准）')
+        # 已确认澄清结论必须进入测试点生成（2026-12-08 修复）：
+        # 旧实现里 clarification_text 只服务于上面的「无摘要兜底」分支，正常路径 P2 完全看不到
+        # 人工结论 → 测试点写出「待 PCI 细化」占位；而 P6 又因这批结论被禁止再提问，
+        # 于是「问题已答但测试点仍待确认」且永远无人补。兜底分支已把结论写进 summary_text，不再重复注入。
+        clarify_hint = '' if summary_is_fallback else self._clarify_confirmed_hint(clarification_text)
+        if clarify_hint:
+            _n_res = len(self._clarify_items_from_text(clarification_text))
+            self._log(f'{scope_label} 已把「已确认澄清结论」注入测试点生成（澄清项 {_n_res} 条，注入 {len(clarify_hint)} 字符）')
         self._log('开始用例设计（阶段3 · 第一段：测试点合并）...')
 
         # 3.1 模块拆分
@@ -4514,9 +4660,13 @@ class ModaoWorkflow:
                     '（finish_reason=length）。请将 analyzer 换为非推理模型、或调大 max_tokens 后重试。'
                 )
             else:
+                # 把 yaml 的真实报错（含行列号）一起带出，省得只看到「YAML 非法」还要去捞日志
+                _yaml_hint = (f'解析器报错：{_LAST_YAML_ERROR[:160]}。'
+                              if _LAST_YAML_ERROR else '')
                 self.prototype.error_message = (
                     '模块拆分结果解析失败：模型已产出内容，但无法解析为有效模块列表'
-                    '（常见原因为 YAML 非法，如字符串引号半包裹）。请检查原始输出后重试。'
+                    '（常见原因为 YAML 非法，如字符串引号半包裹、值写成孤立的 -）。'
+                    f'{_yaml_hint}请检查原始输出后重试。'
                 )
             self.prototype.save(update_fields=['module_split', 'status', 'error_message'])
             self._log(self.prototype.error_message)
@@ -4646,6 +4796,7 @@ class ModaoWorkflow:
                         # 写成 bi == 0 会永远为假 → 首批也只注入 2500 字符精简片段。
                         kb_budget = KB_SUFFIX_MAX_CHARS if bi == 1 else KB_FOLLOWUP_MAX_CHARS
                         batch_prompt = (render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx)
+                                        + clarify_hint
                                         + feature_count_hint + batch_hint + defect_hint + defect_note
                                         + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features),
                                                           max_chars=kb_budget))
@@ -4658,7 +4809,7 @@ class ModaoWorkflow:
                         self._log(f'  模块[{mod_name}] 第{bi}批（{len(batch)}条fused）生成 {len(batch_tps)} 条测试点')
                     self._log(f'  模块[{mod_name}] 分批生成汇总：{len(draft_tps)} 条测试点（{len(fused_rel)}条fused / 每批{batch_size}条）')
                 else:
-                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + feature_count_hint + page_text_hint + defect_hint + defect_note + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features))
+                    tp_prompt = render_prompt(P2_TESTPOINT_GEN, module_info_yaml=mod_ctx) + clarify_hint + feature_count_hint + page_text_hint + defect_hint + defect_note + self._kb_suffix(query_hint=self._kb_hint(mod_name, mod_features))
                     # 预算 6000 → 8000（2026-11-30）：实测 P16 单页首次生成 out=6000 就撞顶
                     # （finish_reason=length），YAML 被截断后解析成 0 条 → 白烧 9005 输入 +
                     # 6000 输出，还要再重试一次。6000 对"9 条需求 + 13 个功能点"已经不够。
@@ -5377,6 +5528,30 @@ class ModaoWorkflow:
         # 为这些**无需求依据**的测试点生成正式用例（实测 TP_AnniversaryList_016：免费功能被
         # 硬凑出「会员过期后跳转续费页」，P6 已挂 PCI-010 标 blocked，用例却照样生成）。
         # 这里按 blocked 过滤；人工填完 PCI 结论后重跑即可恢复。
+        # 2026-12-08：先解除「阻塞依据已消失」的陈旧 blocked。
+        # 澄清结论已答后 P6 不再产出 PCI，但测试点上可能残留 blocked_by=PCI-001 这类悬空引用，
+        # 若不处理，P3 会静默跳过这些**内容已按结论写好**的测试点 → 用例凭空少一条。
+        _known_pci, _answered_pci = self._pci_ids_from_json(
+            getattr(page, 'pci_json', '') if page is not None else '',
+            self.prototype.pci_json or '',
+        )
+        _released = self._release_stale_blocked(all_final_tps, _known_pci, _answered_pci)
+        if _released:
+            self._log('解除 %d 条陈旧阻塞（用例将照常生成）：%s' % (
+                len(_released),
+                '；'.join('%s ← %s' % (tp.get('id') or '?', why) for tp, why in _released[:6])
+                + ('…' if len(_released) > 6 else '')))
+            # 写回解除后的状态，避免测试点页仍显示「阻塞」、下次运行再解除一遍
+            try:
+                _tp_json = json.dumps(all_final_tps, ensure_ascii=False, indent=2)
+                if page is not None:
+                    page.page_testpoints_json = _tp_json
+                    page.save(update_fields=['page_testpoints_json'])
+                else:
+                    self.prototype.final_testpoints_json = _tp_json
+                    self.prototype.save(update_fields=['final_testpoints_json'])
+            except Exception as _e:
+                self._log(f'（提示：解除的 blocked 状态未写回：{_e}；不影响本次用例生成）')
         blocked_tps = [tp for tp in all_final_tps
                        if isinstance(tp, dict)
                        and str(tp.get('status') or '').strip().lower() == 'blocked']
@@ -5759,6 +5934,14 @@ class ModaoWorkflow:
                 mit = (r.get('mitigation') or '').strip()
                 if desc and mit:
                     parts.append(f'【风险 {r.get("id", "")}】{desc}\n  - 处置: {mit}')
+        except Exception:
+            pass
+        # 3) 已确认澄清结论（2026-12-08）：过去这里只有 PCI 答案 + 风险处置，
+        #    导致用例阶段同样看不到人工澄清结论，测试点里的待确认表述被原样继承。
+        try:
+            clarify_hint = self._clarify_confirmed_hint(self.prototype.clarification_log or '')
+            if clarify_hint:
+                parts.append(clarify_hint.strip())
         except Exception:
             pass
         if not parts:
