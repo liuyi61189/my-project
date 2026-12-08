@@ -15,8 +15,14 @@ name: Deploy Production
 #    因此脚本调用一律走带 BOM 的仓库文件（powershell -File ./scripts/xxx.ps1）。
 
 on:
-  push:
-    branches: [main]
+  # 2026-12-08 停用「push 自动部署」。
+  # 原因：本机到 github.com 的连接不稳定 —— DNS 在 20.6.7.17 / 20.247.166.64 /
+  # 57.155.223.240 等 IP 之间漂移，TCP 443 能握手但 TLS/HTTP 层被 reset
+  # （git push 报 Recv failure: Connection was reset），CI 的 checkout 同样随机失败。
+  # 日常发布改用手动：.\scripts\deploy_prod.ps1 -BackendOnly（约 30 秒，已验证可靠）。
+  # 恢复方式：取消下面 push 段注释，并确保 runner 在线、runner 进程能访问 github.com。
+  # push:
+  #   branches: [main]
   workflow_dispatch:
     inputs:
       scope:
