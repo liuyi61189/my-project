@@ -17,6 +17,7 @@ import os
 import json
 import difflib
 import datetime
+import time
 import uuid as uuid_lib
 import threading
 import traceback
@@ -281,14 +282,175 @@ def _recover_stale_designing(proto):
     return True
 
 
+# ---------------- 中断后自动续跑（2026-12-14） ----------------
+# 背景（生产 119/120，12-14 10:44）：后端容器被重建，两条后台线程一起消失——
+# 119 停在阶段1 第 22/43 个画布，120 连阶段0 都没落库。看门狗 2 分钟后把 119 标成 failed，
+# 但**没有任何机制把剩下的活接着干完**，只能等人工发现并点重跑；而僵尸锁还会把重跑挡成 409。
+#
+# 这里只自动续跑「整段都能按画布增量跳过」的两个阶段：
+#   · structuring → run_struct(force=False)：page_summary 已有且 current_stage>=1 的画布自动跳过
+#   · clarifying  → run_clarify()：已有真实澄清条目的画布自动跳过
+# 阶段0（读取）与阶段3（测试点/用例）**故意不自动跑**：它们重跑是全量重算
+# （浏览器逐页读取 / 逐画布重新生成测试点），替用户做这个决定等于白烧模型额度，
+# 只收口成 failed 并在 error_message 里写清"要人工重跑"。
+_AUTO_RESUME_ACTIONS = {'structuring': 'struct', 'clarifying': 'clarify'}
+_SELFHEAL_GUARD = threading.Lock()
+_SELFHEAL_LAST_TS = 0.0
+_SELFHEAL_MIN_SECONDS = 60
+
+
+def _auto_resume(proto, action):
+    """后台线程里增量续跑指定阶段。抢不到锁（别处已在跑）返回 False。
+
+    ⚠️ 用 force=False：调用前 ``_recover_stale_designing`` 已经确认"没有活着的锁"，
+    僵尸锁也已清；这里若还抢不到，说明确实有别的线程刚接手，必须让给它，
+    绝不能强抢（强抢就会两条线程跑同一批画布）。
+    """
+    conflict, key = _acquire_proto_run(proto.pk, action, force=False)
+    if conflict or not key:
+        return False
+
+    def job():
+        try:
+            wf = _build_wf(proto)
+            if action == 'struct':
+                wf.run_struct(force=False)
+            else:
+                wf.run_clarify()
+        finally:
+            _release_runs([key])
+
+    threading.Thread(target=_run_in_thread(proto, job), daemon=True).start()
+    return True
+
+
+def _selfheal_one(proto):
+    """单任务自愈：回收僵尸运行态，能安全续跑的立即续跑。
+
+    返回 ``{'recovered': bool, 'resumed': bool}``：
+      - recovered：本次确实判定"执行进程已死"并回收了残留状态/僵尸锁；
+      - resumed  ：回收后还自动发起了增量续跑（仅阶段1/2）。
+    调用方是同步调用，所以这里不能靠后台线程。
+    """
+    result = {'recovered': False, 'resumed': False}
+    if proto.status not in RUNNING_STATUSES:
+        return result
+    stage = proto.status
+    try:
+        if not _recover_stale_designing(proto):
+            return result                     # 还活着（有活锁）或心跳还新 → 不动
+    except Exception:
+        logger.exception('[selfheal] proto %s 回收失败', proto.pk)
+        return result
+    result['recovered'] = True
+    action = _AUTO_RESUME_ACTIONS.get(stage)
+    if not action:
+        # 阶段0/3 不自动重算，但要让用户知道"为什么"以及"要不要自己点"
+        try:
+            proto.refresh_from_db()
+            why = (' 本次未自动续跑：重新读取原型会逐页扫描整个链接（3~10 分钟）。'
+                   if stage == 'extracting' else
+                   ' 本次未自动续跑：阶段3 重跑会重新生成测试点与用例、重复消耗模型额度。')
+            proto.error_message = ((proto.error_message or '') + why)[:2000]
+            proto.save(update_fields=['error_message'])
+        except Exception:
+            pass
+        return result
+    try:
+        proto.refresh_from_db()
+        if not _auto_resume(proto, action):
+            return result
+        stamp = timezone.localtime().strftime('%H:%M:%S')
+        proto.work_log = ((proto.work_log or '')
+                          + f'\n[{stamp}] ♻ 上次执行进程已消失（容器重启/崩溃），'
+                            f'自动续跑{stage}，已完成的画布会跳过')
+        proto.error_message = ''
+        proto.save(update_fields=['work_log', 'error_message'])
+        result['resumed'] = True
+        logger.warning('[selfheal] proto %s 自动续跑 %s（已清僵尸锁）', proto.pk, action)
+    except Exception:
+        logger.exception('[selfheal] proto %s 自动续跑失败', proto.pk)
+    return result
+
+
+def selfheal_interrupted_runs(limit=10):
+    """扫描「状态还在运行、执行它的进程已死」的任务并逐个自愈。
+
+    返回本次自动续跑的任务 id 列表（排障用）。
+    """
+    resumed = []
+    qs = (ModaoPrototype.objects
+          .filter(status__in=RUNNING_STATUSES)
+          .order_by('updated_at')[:limit])
+    for proto in qs:
+        try:
+            if _selfheal_one(proto)['resumed']:
+                resumed.append(proto.pk)
+        except Exception:
+            logger.exception('[selfheal] proto %s 处理失败', proto.pk)
+    return resumed
+
+
+def _maybe_selfheal():
+    """请求触发的一轮自愈：60 秒最多一次，放后台线程，不拖慢当前请求。"""
+    global _SELFHEAL_LAST_TS
+    now = time.time()
+    if now - _SELFHEAL_LAST_TS < _SELFHEAL_MIN_SECONDS:
+        return
+    if not _SELFHEAL_GUARD.acquire(blocking=False):
+        return
+    try:
+        _SELFHEAL_LAST_TS = now
+    finally:
+        _SELFHEAL_GUARD.release()
+
+    def run():
+        try:
+            selfheal_interrupted_runs()
+        except Exception:
+            logger.exception('[selfheal] 扫描失败')
+        finally:
+            from django.db import close_old_connections
+            close_old_connections()           # 后台线程必须归还连接，否则累积到 max_connections
+
+    threading.Thread(target=run, daemon=True, name='modao-selfheal').start()
+
+
+def _user_project_ids(user):
+    """用户「对该项目有角色关系」的项目 id 集合。
+
+    2026-12-09 统一口径：与项目模块 `get_writable_projects_for_user` 一致 =
+    负责人(owner) ∪ 项目成员(ProjectMember) ∪ **归属角色成员**(Project.role.members)。
+
+    之前只看 ProjectMember，导致「admin 建的任务别人看不到」：
+    项目是挂在组织级角色下的（role 全员自动有权限），但这些人没有 ProjectMember 行，
+    于是既不在 own 里也不在 member_project_ids 里，被整体过滤掉。
+    """
+    from django.db.models import Q
+    from apps.projects.models import Project
+    if user is None or not user.is_authenticated:
+        return []
+    return list(
+        Project.objects.filter(
+            Q(owner=user)
+            | Q(members=user)
+            | Q(role__members=user)
+        ).values_list('id', flat=True).distinct()
+    )
+
+
 def _user_can_access_proto(user, proto):
     """判断用户是否有权查看/操作某条墨刀原型任务。
 
     规则：
     - 超级管理员：全部可访问
     - 任务创建者：可访问
-    - 关联项目的 owner / admin / developer / tester 成员：可访问（viewer 不含）
+    - 关联项目上**有角色关系**的用户：可访问
+      （负责人 / 项目成员 / 归属角色成员，见 `_user_project_ids`）
     - 无关联项目（project 为空）：仅创建者本人可访问
+
+    ⚠️ 这里必须与 `_accessible_proto_qs` 保持同一口径：
+    列表能看到、点进去却 403 是最典型的权限不一致 bug。
     """
     from apps.core.mixins import _is_superuser
     if _is_superuser(user):
@@ -297,27 +459,19 @@ def _user_can_access_proto(user, proto):
         return True
     if not proto.project_id:
         return False
-    from apps.projects.models import ProjectMember
-    return ProjectMember.objects.filter(
-        project_id=proto.project_id,
-        user=user,
-        role__in=('owner', 'admin', 'developer', 'tester'),
-    ).exists()
+    return proto.project_id in _user_project_ids(user)
 
 
 def _accessible_proto_qs(user):
     """返回用户有权限查看的 ModaoPrototype queryset。"""
     from apps.core.mixins import _is_superuser
-    from apps.projects.models import ProjectMember
     if _is_superuser(user):
         return ModaoPrototype.objects.all()
-    # 自己创建的 + 自己是有效成员的项目下的任务
+    # 自己创建的 + 自己有角色关系的项目下的任务
     own = ModaoPrototype.objects.filter(created_by=user)
-    member_project_ids = ProjectMember.objects.filter(
-        user=user,
-        role__in=('owner', 'admin', 'developer', 'tester'),
-    ).values_list('project_id', flat=True).distinct()
-    project_protos = ModaoPrototype.objects.filter(project_id__in=member_project_ids)
+    project_protos = ModaoPrototype.objects.filter(
+        project_id__in=_user_project_ids(user)
+    )
     return (own | project_protos).distinct()
 
 
@@ -946,12 +1100,16 @@ def modao_list(request):
     - project: 按项目ID过滤
     - version: 按版本ID过滤
 
-    权限规则：
+    权限规则（2026-12-09 起）：
     - 超级管理员：可查看所有人的任务；
-    - 普通用户：可查看自己创建的 + 自己是项目成员（owner/admin/developer/tester）的项目下的任务。
+    - 普通用户：可查看自己创建的 + **自己有角色关系的项目**下的任务
+      （项目负责人 / 项目成员 / 归属角色的成员，见 `_user_project_ids`）。
     """
     from apps.core.mixins import _is_superuser
     is_admin = _is_superuser(request.user)
+    # 打开列表即触发一轮自愈（节流 60s、后台线程）：容器重启后中断的任务会被
+    # 自动续跑（阶段1/2）或收口成带原因的 failed，不用等用户逐个点进去才发现
+    _maybe_selfheal()
     qs = _accessible_proto_qs(request.user).order_by('-created_at')
 
     project_id = request.query_params.get('project')
@@ -961,9 +1119,11 @@ def modao_list(request):
     if version_id:
         qs = qs.filter(version_id=version_id)
 
-    # 批量回收列表中可能卡死的 designing 状态
-    for p in qs.filter(status__in=('extracting', 'structuring', 'clarifying', 'designing')):
-        _recover_stale_designing(p)
+    # 列表里可能卡死的运行态：逐个自愈。
+    # 2026-12-14 起不再只「标 failed」——阶段1/2 会直接增量续跑（已完成画布跳过），
+    # 阶段0/3 才只收口并写清"为什么不自动续跑"。
+    for p in list(qs.filter(status__in=RUNNING_STATUSES)[:10]):
+        _selfheal_one(p)
     # ⚠️ 必须用轻量序列化器（2026-10-23）：
     # 原来这里用完整的 ModaoPrototypeSerializer，把每个原型的全部阶段产物
     # （extracted_json / testcases_json / pages 逐页数据等）都塞进列表响应，
@@ -1119,7 +1279,11 @@ def modao_running(request, pk):
     proto = get_object_or_404(ModaoPrototype, pk=pk)
     # 先取心跳差值：回收会 save()，auto_now 会把 updated_at 刷成当前时间，之后就量不到了
     idle_sec = int((timezone.now() - proto.updated_at).total_seconds()) if proto.updated_at else None
-    stale = _recover_stale_designing(proto)
+    # 与 detail 同源：回收僵尸态，阶段1/2 顺带自动续跑（返回 stale=True 让前端提示"已中断/已续跑"）
+    _heal = _selfheal_one(proto)
+    stale = _heal['recovered']
+    if stale:
+        proto.refresh_from_db()
     proto_running = _running_proto_run(proto.pk)
     running_pages = _running_page_runs(proto.pk)
     return Response({
@@ -2096,8 +2260,12 @@ def modao_ask(request, pk):
 @api_view(['GET', 'DELETE'])
 def modao_detail(request, pk):
     proto = get_object_or_404(ModaoPrototype, pk=pk)
-    # 自动回收僵尸运行态（无锁 + 心跳停）：打开页面即解除前端按钮禁用，用户可直接重跑
-    _recover_stale_designing(proto)
+    # 自动回收僵尸运行态（无锁 + 心跳停）：打开页面即解除前端按钮禁用，用户可直接重跑。
+    # 2026-12-14 起，阶段1/2 会在回收后**直接增量续跑**（阶段0/3 只回收、不自动重算），
+    # 所以这里要同步调用并按需重读，保证返回给前端的是最新状态。
+    _heal = _selfheal_one(proto)
+    if _heal['recovered'] or _heal['resumed']:
+        proto.refresh_from_db()
     if request.method == 'DELETE':
         if not _user_can_access_proto(request.user, proto):
             return Response({'detail': '无权删除该任务'}, status=http_status.HTTP_403_FORBIDDEN)

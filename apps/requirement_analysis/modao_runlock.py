@@ -74,6 +74,21 @@ _HASH_TTL_MS = 24 * 3600 * 1000                       # hash 整体兜底 TTL，
 _WRITE_LOCK_TTL_MS = 300 * 1000                       # 写锁临界区实测秒级，5 分钟足够
 _WRITE_LOCK_WAIT_SECONDS = 300.0
 
+# 进程心跳（2026-12-14）：每个后端进程把自己登记成 ``testhub:modao:proc:<boot>``，
+# 定期续期（TTL 90 秒）。于是"锁的持有者是否还活着"= "它的心跳键还在不在"，
+# 与 hostname / pid 完全解耦。
+#
+# 为什么必须换掉 hostname 判据（2026-12-14 生产 119/120 实例）：
+#   容器被 compose 重建后 hostname 变了，``_should_purge`` 里 ``host != _HOST``
+#   会把"同机的上一代容器"当成"异机/别的副本"，于是**永远不清**它留下的锁——
+#   任务被标 failed 了，锁却挂满 6 小时，用户点重跑只能吃 409（必须勾「强制重跑」）。
+#   心跳键随进程消失（容器被杀后 90 秒内过期），这种僵尸锁就能被自动回收了。
+_PROC_KEY = _KEY_PREFIX + ':proc:%s'
+_PROC_TTL_MS = 90 * 1000
+_PROC_BEAT_SECONDS = 30
+_BEAT_THREAD = None
+_BEAT_LOCK = threading.Lock()
+
 # ---------------- Redis 客户端（懒加载 + 失败冷却） ----------------
 
 _CLIENT = None
@@ -120,7 +135,71 @@ def get_client():
             return None
         _CLIENT = client
         logger.info('[runlock] 任务锁已启用 Redis: %s', url.rsplit('@', 1)[-1])
-        return _CLIENT
+    # 出锁再起心跳：心跳线程内部也会调 get_client，避免与 _CLIENT_LOCK 相互等待
+    start_heartbeat()
+    return _CLIENT
+
+
+def _beat_once():
+    """把本进程心跳写进 Redis（TTL 90 秒）。Redis 不可用返回 False。"""
+    client = get_client()
+    if client is None:
+        return False
+    try:
+        client.psetex(_PROC_KEY % BOOT_ID, _PROC_TTL_MS, str(int(time.time() * 1000)))
+        return True
+    except Exception as e:
+        _degrade(e)
+        return False
+
+
+def start_heartbeat():
+    """启动本进程心跳线程（幂等）。第一次拿到 Redis 客户端时自动调用。"""
+    global _BEAT_THREAD
+    with _BEAT_LOCK:
+        if _BEAT_THREAD is not None:
+            return
+        def loop():
+            while True:
+                try:
+                    _beat_once()
+                except Exception:                # 心跳失败不能影响业务
+                    pass
+                time.sleep(_PROC_BEAT_SECONDS)
+        t = threading.Thread(target=loop, daemon=True, name='modao-lock-beat')
+        _BEAT_THREAD = t                          # 先登记再启动，避免线程内重入时重复创建
+        t.start()
+
+
+def stop_heartbeat():
+    """测试/排障用：让心跳线程尽快退出（下一轮唤醒后自然结束）。"""
+    global _BEAT_THREAD
+    with _BEAT_LOCK:
+        _BEAT_THREAD = None
+    client = get_client()
+    if client is not None:
+        try:
+            client.delete(_PROC_KEY % BOOT_ID)
+        except Exception:
+            pass
+
+
+def _proc_alive(boot):
+    """另一个进程是否还活着（看心跳键）。
+
+    返回 True / False / **None**（None 表示 Redis 不可用、无法判断），
+    调用方拿到 None 时必须回落到旧的 host/pid 判据。
+    """
+    if not boot:
+        return None
+    client = get_client()
+    if client is None:
+        return None
+    try:
+        return bool(client.exists(_PROC_KEY % boot))
+    except Exception as e:
+        _degrade(e)
+        return None
 
 
 def _degrade(exc):
@@ -478,16 +557,21 @@ def _pid_alive(pid):
 def is_run_alive(rec):
     """这条锁的持有者是否**仍然活着**（决定"有锁"能不能当作"任务在跑"的证据）。
 
-    三层判断，从强到弱：
-      ① ``boot`` 与本进程相同 → 就是本进程加的，必然活着；
-      ② 同机（``host`` 相同）→ 用 ``os.kill(pid, 0)`` 真实探测：
-         容器里跑 runserver，运维脚本/别的 shell 也可能加锁，这一步能区分"活进程"与"死进程遗留"；
-      ③ 异机（多副本/多机）→ 探测不到，只承认"不确定"，返回 False（交给心跳判据兜底）。
+    判断顺序（2026-12-14 起以心跳为主）：
+      ① ``boot`` 与本进程相同 → 本进程加的，必然活着；
+      ② 进程心跳键 ``proc:<boot>`` 存在 → 该进程（可能在别的容器/别的机器）还活着；
+      ③ 心跳键不存在 → 该进程已死（容器被重建、进程崩溃、或换机器），**这是最强判据**，
+         与 hostname/pid 无关，正是它能解决"容器重建后 hostname 变了、旧锁永远清不掉"；
+      ④ Redis 不可用（拿不到心跳信息）→ 回落到旧的同机 pid 探测。
     """
     if not rec:
         return False
-    if (rec.get('boot') or '') == BOOT_ID:
+    boot = rec.get('boot') or ''
+    if boot == BOOT_ID:
         return True
+    alive = _proc_alive(boot)
+    if alive is not None:
+        return bool(alive)
     host = rec.get('host') or ''
     if host and host == _HOST:
         return _pid_alive(rec.get('pid'))
@@ -498,12 +582,29 @@ def _should_purge(rec):
     """该条锁是否确定是"死掉的执行者遗留"、可以安全删除。
 
     - 本进程的锁：绝不删；
+    - 心跳键不存在：进程已死 → 删（容器重建/换机/崩溃全覆盖）；
+      ⚠️ 但 120 秒内新加的锁给宽限：可能是**没有心跳的老版本进程**（滚动发布期间还在跑），
+         此时退回同机 pid 探测，避免把活线程的锁清掉；
     - 无 ``host`` 的旧格式记录：一定是本次部署前的进程写的（新代码必带 host），删；
-    - 同机：pid 不存活才删；
-    - 异机：无法探测，保守不删（由 6 小时 ``PAGE_RUN_STALE_SECONDS`` 兜底）。
+    - Redis 不可用：退回"同机 pid 不存活才删，异机保守不删"。
     """
-    if (rec.get('boot') or '') == BOOT_ID:
+    boot = rec.get('boot') or ''
+    if boot == BOOT_ID:
         return False
+    alive = _proc_alive(boot)
+    if alive is True:
+        return False
+    if alive is False:
+        started = int(rec.get('started_ms') or 0)
+        age_sec = (int(time.time() * 1000) - started) / 1000.0 if started else 0.0
+        if age_sec < 120:
+            host = rec.get('host') or ''
+            if not host:
+                return True
+            if host == _HOST:
+                return not _pid_alive(rec.get('pid'))
+            return False
+        return True
     host = rec.get('host') or ''
     if not host:
         return True
