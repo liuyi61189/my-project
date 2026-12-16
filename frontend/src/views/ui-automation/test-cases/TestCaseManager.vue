@@ -83,10 +83,18 @@
           <div class="detail-header">
             <h3>{{ selectedTestCase.name }}</h3>
             <div class="detail-actions">
-              <el-button size="small" data-guard="off" @click="addStep">
-                <el-icon><Plus /></el-icon>
-                添加步骤
-              </el-button>
+              <el-tooltip
+                :content="selectedStepIndex >= 0
+                  ? '插入到选中的这一步之后'
+                  : '追加到步骤末尾；点击某一步可改为插入到它之后'"
+                placement="top"
+                :show-after="400"
+              >
+                <el-button size="small" data-guard="off" @click="addStep">
+                  <el-icon><Plus /></el-icon>
+                  {{ selectedStepIndex >= 0 ? `插入到第 ${selectedStepIndex + 1} 步之后` : '添加步骤' }}
+                </el-button>
+              </el-tooltip>
               <el-button size="small" type="primary" @click="saveTestCase">
                 <el-icon><Check /></el-icon>
                 保存
@@ -211,7 +219,12 @@
                   @change="onStepsReorder"
                 >
                   <template #item="{ element, index }">
-                    <div class="step-item" :class="{ expanded: element.expanded }">
+                    <!-- 点击整行即「选中」该步：选中后「添加步骤」会在该步之后插入，而不是追加到末尾 -->
+                    <div
+                      class="step-item"
+                      :class="{ expanded: element.expanded, selected: selectedStepIndex === index }"
+                      @click="selectStep(index)"
+                    >
                       <div class="step-header">
                         <div class="step-left">
                           <el-icon class="drag-handle"><Rank /></el-icon>
@@ -270,16 +283,26 @@
                           </el-select>
                         </div>
                         <div class="step-right">
+                          <el-tooltip content="在此步之后插入新步骤" placement="top" :show-after="400">
+                            <el-button
+                              size="small"
+                              text
+                              class="insert-step-btn"
+                              @click.stop="insertStep(index)"
+                            >
+                              <el-icon><Plus /></el-icon>
+                            </el-button>
+                          </el-tooltip>
                           <el-button
                             size="small"
                             text
-                            @click="element.expanded = !element.expanded"
+                            @click.stop="element.expanded = !element.expanded"
                           >
                             <el-icon>
                               <component :is="element.expanded ? 'ArrowUp' : 'ArrowDown'" />
                             </el-icon>
                           </el-button>
-                          <el-button size="small" text type="danger" @click="removeStep(index)">
+                          <el-button size="small" text type="danger" @click.stop="removeStep(index)">
                             <el-icon><Delete /></el-icon>
                           </el-button>
                         </div>
@@ -408,7 +431,7 @@
                   <pre class="error-message">{{ executionResult.error_message }}</pre>
                 </el-alert>
               </div>
-              <el-tabs v-model="resultActiveTab">
+              <el-tabs v-model="resultActiveTab" @tab-change="resultTabTouched = true">
                 <el-tab-pane label="步骤结果" name="steps">
                   <div class="logs-container">
                     <div v-if="stepResultList.length > 0">
@@ -424,15 +447,14 @@
                           </el-tag>
                           <span class="log-action">{{ getActionText(step.action_type) }}</span>
                           <span class="log-desc">{{ step.description }}</span>
-                          <!-- 每步截图缩略图 -->
-                          <div v-if="step.screenshot" class="step-screenshot-thumb" @click.stop>
-                            <el-image
-                              :src="step.screenshot"
-                              fit="cover"
-                              :preview-src-list="getStepScreenshotList()"
-                              :initial-index="getStepScreenshotIndex(index)"
-                              :hide-on-click-modal="true"
-                            />
+                          <!-- 每步截图缩略图：点击打开大图，可左右切换上/下一张 -->
+                          <div
+                            v-if="step.screenshot"
+                            class="step-screenshot-thumb"
+                            @click.stop="openStepViewer(index)"
+                            :title="`查看步骤 ${step.step_number} 截图（可左右切换）`"
+                          >
+                            <el-image :src="step.screenshot" fit="cover" />
                           </div>
                         </div>
                         <div v-if="step.error" class="log-error">
@@ -447,18 +469,23 @@
                 <el-tab-pane label="执行日志" name="logs">
                   <div class="logs-container">
                     <div v-if="parsedExecutionLogs.length > 0">
-                      <div v-for="(step, index) in parsedExecutionLogs" :key="index" class="log-item">
-                        <div class="log-header">
-                          <el-tag :type="step.success ? 'success' : 'danger'" size="small">
-                            步骤 {{ step.step_number }}
-                          </el-tag>
-                          <span class="log-action">{{ getActionText(step.action_type) }}</span>
-                          <span class="log-desc">{{ step.description }}</span>
-                        </div>
-                        <div v-if="step.error" class="log-error">
-                          <el-icon><WarningFilled /></el-icon>
-                          <pre class="error-message">{{ step.error }}</pre>
-                        </div>
+                      <div v-for="(log, index) in parsedExecutionLogs" :key="index" class="log-item">
+                        <!-- 纯文本日志行（后端 '\n'.join 落库的文本） -->
+                        <pre v-if="log.text !== undefined" class="log-text">{{ log.text || ' ' }}</pre>
+                        <!-- 结构化日志条目（JSON 数组形态时的旧渲染） -->
+                        <template v-else>
+                          <div class="log-header">
+                            <el-tag :type="log.success === false ? 'danger' : 'success'" size="small">
+                              步骤 {{ log.step_number }}
+                            </el-tag>
+                            <span class="log-action">{{ getActionText(log.action_type) }}</span>
+                            <span class="log-desc">{{ log.description }}</span>
+                          </div>
+                          <div v-if="log.error" class="log-error">
+                            <el-icon><WarningFilled /></el-icon>
+                            <pre class="error-message">{{ log.error }}</pre>
+                          </div>
+                        </template>
                       </div>
                     </div>
                     <el-empty v-else description="暂无执行日志" />
@@ -792,6 +819,18 @@
         </template>
         <el-tag v-if="recordAutoCapture" size="small" type="success" style="margin-left: 8px">自动捕获</el-tag>
         <el-tag size="small" type="info" style="margin-left: 8px">{{ recordCaseName }}</el-tag>
+        <el-tooltip
+          content="录制中每个轮询周期（约 2 秒）刷新一次手机镜像；慢设备或弱网可关闭，改用「重新探测」手动刷新"
+          placement="bottom"
+          :show-after="400"
+        >
+          <el-switch
+            v-model="recordLiveMirror"
+            size="small"
+            active-text="实时镜像"
+            style="margin-left: 14px"
+          />
+        </el-tooltip>
       </div>
       <div v-else-if="recordedSteps.length" class="recording-banner stopped">
         ✅ 已停止实时录制，请确认下方步骤后点击「生成用例」
@@ -930,6 +969,16 @@
         <el-button v-else type="danger" text @click="discardRecord">放弃录制</el-button>
       </template>
     </el-dialog>
+
+    <!-- 步骤截图大图查看：支持左右箭头 / ←→ 键切换上一张、下一张 -->
+    <el-image-viewer
+      v-if="stepViewerVisible"
+      :url-list="stepViewerUrls"
+      :initial-index="stepViewerIndex"
+      teleported
+      hide-on-click-modal
+      @close="stepViewerVisible = false"
+    />
   </div>
 </template>
 
@@ -980,12 +1029,16 @@ const realProjectId = ref(null) // 实际 UiProject ID
 const testCases = ref([])
 const selectedTestCase = ref(null)
 const currentSteps = ref([])
+// 当前选中的步骤下标（-1 = 未选中）。决定「添加步骤」是插入还是追加
+const selectedStepIndex = ref(-1)
 const availableElements = ref([])
 const searchKeyword = ref('')
 const showCreateDialog = ref(false)
 const editingTestCase = ref(null)
 const executionResult = ref(null)
 const resultActiveTab = ref('logs')
+// 用户是否手动切过结果 Tab：一旦切过，轮询/完成时不再自动跳走（否则每 1.5s 被弹回"日志"）
+const resultTabTouched = ref(false)
 const allStepsExpanded = ref(false)
 const showSteps = ref(true)
 const showScreenshotPreview = ref(false)
@@ -1000,7 +1053,10 @@ const historyLoading = ref(false)
 const selectedHistoryId = ref(null)
 const historyCollapsed = ref(false)
 const selectedEngine = ref('appium')  // 默认使用Appium（真机录制）
-const recordingEngine = ref('appium')  // 录制引擎：appium（经 Appium Server）或 airtest（直连设备 ADB）
+// 录制引擎：appium（经 Appium Server）或 airtest（直连设备 ADB）。
+// 默认 airtest：2026-12-14 用户要求 —— 纯 Airtest 只需宿主 adb，不依赖 Appium Server，
+// 而 Appium 未启动时（本机 4723 常拒绝连接）会白跑一次再报错，每次都要手动切换很烦。
+const recordingEngine = ref('airtest')
 const selectedBrowser = ref('chrome')  // 默认使用Chrome
 const headlessMode = ref(false)  // 默认使用有头模式
 // Appium 相关
@@ -1033,16 +1089,28 @@ const filteredTestCases = computed(() => {
 })
 
 // 解析执行日志
+// ⚠️ 2026-12-14 修的显示 bug：后端 `execution_logs` 是**纯文本**
+//   （各引擎都是 `'\n'.join(logs)` 落库），旧实现直接 `JSON.parse`，
+//   必然抛异常 → 捕获后返回 []，于是「执行日志」永远显示"暂无执行日志"，
+//   哪怕数据库里已经有内容（线上就是这样：DB 有 3 行，界面空白）。
+//   现在：先按 JSON 数组尝试（少数历史数据/其它引擎可能存 JSON），
+//   失败则按行切成 `{ text }` 条目，模板用等宽文本逐行渲染。
 const parsedExecutionLogs = computed(() => {
-  if (!executionResult.value || !executionResult.value.logs) return []
-  try {
-    return typeof executionResult.value.logs === 'string'
-      ? JSON.parse(executionResult.value.logs)
-      : executionResult.value.logs
-  } catch (e) {
-    console.error('解析执行日志失败:', e)
-    return []
+  const raw = executionResult.value && executionResult.value.logs
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw
+  if (typeof raw !== 'string') return []
+  const text = raw.trim()
+  if (!text) return []
+  if (text.startsWith('[')) {
+    try {
+      const arr = JSON.parse(text)
+      if (Array.isArray(arr)) return arr
+    } catch (e) {
+      // 不是 JSON ⇒ 按纯文本处理（正常路径）
+    }
   }
+  return text.split(/\r?\n/).map((line) => ({ text: line }))
 })
 
 // 优先使用结构化的步骤结果（后端 step_results，含每步成功/失败与错误），
@@ -1053,7 +1121,10 @@ const stepResultList = computed(() => {
   if (Array.isArray(r.step_results) && r.step_results.length > 0) {
     return r.step_results
   }
-  return parsedExecutionLogs.value
+  // 纯文本日志条目没有 step_number，不能当步骤结果渲染（否则全是"步骤 undefined"）
+  return parsedExecutionLogs.value.filter(
+    (x) => x && typeof x === 'object' && x.step_number !== undefined && x.step_number !== null
+  )
 })
 
 // 失败步骤序号（取第一个失败步骤），用于标题提示
@@ -1062,18 +1133,31 @@ const failedStepCount = computed(() => {
   return failed ? failed.step_number : 0
 })
 
-// 每步截图预览辅助
-const getStepScreenshotList = () => {
-  return (executionResult.value?.step_results || [])
-    .map(s => s.screenshot).filter(Boolean)
-}
-const getStepScreenshotIndex = (idx) => {
-  let screenshotIdx = -1
-  const steps = executionResult.value?.step_results || []
-  for (let i = 0; i <= idx && i < steps.length; i++) {
-    if (steps[i]?.screenshot) screenshotIdx++
-  }
-  return Math.max(0, screenshotIdx)
+// 每步截图：收集成有序列表，供大图查看器左右切换（上一张/下一张）
+//
+// 为什么自己做查看器而不用 el-image 的 preview-src-list：
+//   el-image 的预览必须把它挂在被点的那张图上，列表/初始下标靠 props 传，
+//   列表一变就要靠重新渲染才生效，实测点击某一步经常定位到第 1 张、
+//   也看不到左右箭头。这里用 el-image-viewer 单独渲染，`initial-index`
+//   按真实列表下标给，箭头/键盘切换都是组件原生能力。
+const stepScreenshots = computed(() => {
+  const out = []
+  ;(executionResult.value?.step_results || []).forEach((s, i) => {
+    if (s && s.screenshot) {
+      out.push({ url: s.screenshot, stepNumber: s.step_number, index: i })
+    }
+  })
+  return out
+})
+const stepViewerVisible = ref(false)
+const stepViewerIndex = ref(0)
+const stepViewerUrls = computed(() => stepScreenshots.value.map(x => x.url))
+
+const openStepViewer = (idx) => {
+  const pos = stepScreenshots.value.findIndex(x => x.index === idx)
+  if (pos < 0) return
+  stepViewerIndex.value = pos
+  stepViewerVisible.value = true
 }
 
 // 结果标题：根据真实状态展示 执行中/执行成功/执行失败
@@ -1198,6 +1282,7 @@ const selectTestCase = async (testCase) => {
   }
   // 只有在切换到不同用例时才清空执行结果
   executionResult.value = null
+  selectedStepIndex.value = -1
   showSteps.value = true
   // 加载该用例的执行历史记录
   executionHistory.value = []
@@ -1242,28 +1327,55 @@ const viewExecution = async (record) => {
   }
 }
 
+const createEmptyStep = () => ({
+  // id 只用于 vuedraggable 的 item-key，插入时用 时间戳+随机数 避免同一毫秒冲突
+  id: Date.now() + Math.floor(Math.random() * 1000),
+  action_type: 'click',
+  element_id: '',
+  input_value: '',
+  wait_time: 1000,
+  assert_type: 'textContains',
+  assert_value: '',
+  description: '',
+  expanded: true
+})
+
+// 点击步骤行 = 选中该步（再点一次取消）。选中位置决定「添加步骤」插到哪里
+const selectStep = (index) => {
+  selectedStepIndex.value = selectedStepIndex.value === index ? -1 : index
+}
+
+// 在第 index 步之后插入新步骤
+const insertStep = (index) => {
+  const target = Math.max(-1, Math.min(index, currentSteps.value.length - 1))
+  currentSteps.value.splice(target + 1, 0, createEmptyStep())
+  selectedStepIndex.value = target + 1
+}
+
 const addStep = () => {
-  const newStep = {
-    id: Date.now(),
-    action_type: 'click',
-    element_id: '',
-    input_value: '',
-    wait_time: 1000,
-    assert_type: 'textContains',
-    assert_value: '',
-    description: '',
-    expanded: true
+  // 有选中步骤 → 插到它后面；没有选中 → 追加到末尾（保持原行为）
+  const at = selectedStepIndex.value
+  if (at >= 0 && at < currentSteps.value.length) {
+    insertStep(at)
+    return
   }
-  currentSteps.value.push(newStep)
+  currentSteps.value.push(createEmptyStep())
+  selectedStepIndex.value = currentSteps.value.length - 1
 }
 
 const removeStep = (index) => {
   currentSteps.value.splice(index, 1)
+  // 删除后修正选中位置，避免指向错行
+  if (selectedStepIndex.value === index) {
+    selectedStepIndex.value = -1
+  } else if (selectedStepIndex.value > index) {
+    selectedStepIndex.value -= 1
+  }
 }
 
 const onStepsReorder = () => {
-  // 步骤重新排序后的处理
-  console.log('步骤已重新排序')
+  // 拖拽重排后原下标已失效，清空选中
+  selectedStepIndex.value = -1
 }
 
 const onActionTypeChange = (step) => {
@@ -1349,6 +1461,7 @@ const runTestCase = async (testCase) => {
   }
 
   isRunning.value = true
+  resultTabTouched.value = false  // 新一轮执行开始，恢复自动跳 Tab
   try {
     if (selectedEngine.value === 'appium') {
       ElMessage.info(`开始执行 App 自动化测试... (引擎: Appium, 设备: ${selectedDeviceId.value})`)
@@ -1474,7 +1587,8 @@ const pollExecutionResult = async (executionId) => {
         screenshots: lastData.screenshots || [],
         execution_time: lastData.execution_time || 0
       }
-      resultActiveTab.value = 'logs'
+      // 只在用户没有手动切过 Tab 时才默认停在"日志"；切到"步骤结果"后保持不动
+      if (!resultTabTouched.value) resultActiveTab.value = 'logs'
       showSteps.value = false
       // 记录本次 poll 对应的执行 id，供「停止执行」使用
       runningExecutionId.value = executionId
@@ -1494,8 +1608,8 @@ const pollExecutionResult = async (executionId) => {
     step_results: lastData?.step_results || [],
     error_message: lastData?.error_message || ''
   }
-  // 完成后优先展示"步骤结果"，让用户直接看到失败到第几步
-  resultActiveTab.value = 'steps'
+  // 完成后优先展示"步骤结果"，让用户直接看到失败到第几步（用户手动切过则尊重其选择）
+  if (!resultTabTouched.value) resultActiveTab.value = 'steps'
   showSteps.value = false
   if (isSuccess) {
     ElMessage.success('测试用例执行成功')
@@ -1690,7 +1804,10 @@ const saveTestCaseForm = async () => {
       // 创建新用例
       const response = await createTestCase(data)
       ElMessage.success('测试用例创建成功')
-      testCases.value.push(response.data)
+      const created = response.data
+      testCases.value.push(created)
+      // 新建后直接选中新用例，省得用户再去列表里翻找
+      await selectTestCase(created)
     }
 
     showCreateDialog.value = false
@@ -2138,29 +2255,134 @@ const recordScript = ref('')
 const recordElementFilter = ref('')
 const recordOnlyClickable = ref(true)
 const recordScreenshot = ref('')
-// 步骤轮询定时器：录制中自动拉取最新步骤（含自动捕获的触摸步骤）
+// 实时镜像：录制期间每个轮询周期顺带拉一次设备截图（默认开）。
+// 关掉可省带宽/慢设备上更稳，仍可用「重新探测」按钮手动刷新。
+const recordLiveMirror = ref(true)
+// 步骤轮询：录制中自动拉取新增步骤（含自动捕获的真机触摸步骤）
+//
+// ⚠️ 必须用「上一轮结束后再排下一轮」（链式 setTimeout）而不是 setInterval
+//    （2026-12-14 录制卡死排查）。原因：真机一次 dump+截图可能要 1~3 秒，
+//    固定 2 秒的 setInterval 会在慢的时候不断叠加请求；叠加后设备更慢，
+//    请求越堆越多，最后连登录/切页面这些无关接口都排不上队 —— 整页卡死。
+//    链式调用保证"任何时刻最多只有一个轮询在飞"。
+const STEP_POLL_INTERVAL = 2000
+// 实时镜像节流：**有操作（上一轮拿到新步骤）快刷，静止时慢刷**。
+// 镜像不是刚需，不能让它常驻"每 2 秒一张整屏截图"，否则慢设备上又回到
+// 「截图占满设备 → 点击/dump 抢不到锁 → 越录越卡」的老路。
+const MIRROR_FAST_MS = 2500   // 刚有操作：跟手
+const MIRROR_IDLE_MS = 6000   // 静止：只要能看到当前画面
+// 自愈：带截图的轮询连续偏慢/设备忙，自动关掉实时镜像（步骤记录不受影响）
+const MIRROR_SLOW_MS = 5000
+const MIRROR_SLOW_STREAK_LIMIT = 2
 let stepPollTimer = null
-const _startStepPolling = () => {
-  _stopStepPolling()
-  stepPollTimer = setInterval(async () => {
-    if (!recording.value) return
+let stepPollBusy = false
+let lastShotAt = 0
+let lastPollHadNewStep = false
+let mirrorSlowStreak = 0
+// 后端判定"设备长时间无响应"时只提示一次，避免每 2 秒刷一条错误弹窗
+const recordStuckWarned = ref(false)
+const _stepPollTick = async () => {
+  stepPollTimer = null
+  if (!recording.value) return
+  if (!stepPollBusy) {
+    stepPollBusy = true
+    const tickStartedAt = Date.now()
     try {
-      const response = await recordingPage({})
-      if (response.data.success) {
-        // 仅在步骤数变化时更新（避免频繁渲染）
-        const newSteps = response.data.steps || []
-        if (newSteps.length !== recordedSteps.value.length) {
-          recordedSteps.value = newSteps
-          recordScript.value = response.data.airtest_script || ''
+      // 轮询只拉「新增步骤」；实时镜像开启时顺带要一张截图（后端 need_shot 只做
+      // screencap，不再连带全量 dump 控件，见 views.recording_page 注释）。
+      // 截图按「上一轮是否有新步骤」自适应间隔；正在拖拽录制滑动时冻结镜像，
+      // 免得图片换掉打断取点。
+      const mirrorInterval = lastPollHadNewStep ? MIRROR_FAST_MS : MIRROR_IDLE_MS
+      const wantShot = recordLiveMirror.value &&
+        !recSwipeStart.value &&
+        Date.now() - lastShotAt >= mirrorInterval
+      const pollPayload = { since: recordedSteps.value.length }
+      if (wantShot) pollPayload.need_screenshot = 1
+      const response = await recordingPage(pollPayload)
+      const data = response.data || {}
+      if (wantShot) {
+        // 无论这轮有没有拿到图都推进时间戳：设备忙时不能每 2 秒重试，
+        // 否则"忙 → 更忙"，正是之前卡死的正反馈。
+        lastShotAt = Date.now()
+        // 自愈：带截图的轮询持续偏慢或设备一直忙 → 自动关掉实时镜像并告知一次。
+        // 步骤轮询继续（它不碰设备），录制本身不受影响。
+        const slow = data.busy || (Date.now() - tickStartedAt > MIRROR_SLOW_MS)
+        mirrorSlowStreak = slow ? mirrorSlowStreak + 1 : 0
+        if (mirrorSlowStreak >= MIRROR_SLOW_STREAK_LIMIT && recordLiveMirror.value) {
+          recordLiveMirror.value = false
+          mirrorSlowStreak = 0
+          ElMessage.warning('设备截图较慢，已自动暂停「实时镜像」（步骤记录不受影响），可点开关重新开启')
         }
       }
-    } catch (_) {
-      // 静默失败，下次轮询重试
+      if (data && data.stuck && !recordStuckWarned.value) {
+        recordStuckWarned.value = true
+        ElMessage({
+          type: 'error',
+          duration: 0,
+          showClose: true,
+          message: data.message || '设备无响应，录制无法继续，请停止录制后重新开始',
+        })
+      }
+      if (data.success && !data.busy) {
+        const added = data.steps || []
+        // 下一轮据此决定镜像快刷还是慢刷（有操作 = 画面在变）
+        lastPollHadNewStep = added.length > 0
+        const total = typeof data.total === 'number' ? data.total : null
+        // 仅在步骤数变化时更新（避免每 2 秒重渲染整个列表）
+        if (added.length || (total !== null && total !== recordedSteps.value.length)) {
+          if (added.length) {
+            // 后端返回的是 since 之后的增量，直接追加即可
+            recordedSteps.value = recordedSteps.value.concat(added)
+          } else if (total !== null && total !== recordedSteps.value.length) {
+            // 数量对不上（跨越了会话重置等），等下一轮全量刷新兜底
+          }
+          recordScript.value = data.airtest_script || recordScript.value
+        }
+        // 镜像刷新：只在拿到新图且与当前不同才替换（避免 <img> 反复解码同一张图）
+        if (wantShot && data.screenshot && data.screenshot !== recordScreenshot.value) {
+          recordScreenshot.value = data.screenshot
+        }
+      }
+    } catch (error) {
+      // 后端返回 400「没有进行中的录制会话」= 会话已失效（后端重启/被清理）。
+      // 此时前端还停在"录制中"横幅，若继续静默轮询，用户会看到
+      // "界面一直不更新、手机上点也没反应" 却得不到任何提示（2026-12-14 实例：
+      // 热更新后端触发 runserver reload，内存里的 RECORDING_SESSIONS 被清空）。
+      const status = error?.response?.status
+      const msg = error?.response?.data?.message || ''
+      if (status === 400 && msg.includes('录制会话')) {
+        const lost = recordedSteps.value.length
+        recording.value = false
+        _stopStepPolling()
+        ElMessage({
+          type: 'warning',
+          duration: 0,
+          showClose: true,
+          message: lost
+            ? `录制会话已失效（后端服务重启或会话被清理），本次已录的 ${lost} 步已丢失，请重新点击「开始录制」`
+            : '录制会话已失效（后端服务重启或会话被清理），请重新点击「开始录制」',
+        })
+        return
+      }
+      // 其它错误静默失败，下一轮再试
+    } finally {
+      stepPollBusy = false
     }
-  }, 2000)
+  }
+  if (recording.value) {
+    stepPollTimer = setTimeout(_stepPollTick, STEP_POLL_INTERVAL)
+  }
+}
+const _startStepPolling = () => {
+  _stopStepPolling()
+  stepPollTimer = setTimeout(_stepPollTick, STEP_POLL_INTERVAL)
 }
 const _stopStepPolling = () => {
-  if (stepPollTimer) { clearInterval(stepPollTimer); stepPollTimer = null }
+  if (stepPollTimer) { clearTimeout(stepPollTimer); stepPollTimer = null }
+  stepPollBusy = false
+  lastShotAt = 0
+  lastPollHadNewStep = false
+  mirrorSlowStreak = 0
 }
 const filteredRecordElements = computed(() => {
   let list = recordedElements.value
@@ -2204,6 +2426,7 @@ const openRecording = async () => {
       recording.value = true
       recOpMode.value = 'click'
       recSwipeStart.value = null
+      recordStuckWarned.value = false
       recordedElements.value = response.data.elements || []
       recordedSteps.value = response.data.steps || []
       recordScript.value = response.data.airtest_script || ''
@@ -2252,6 +2475,7 @@ const openContinueRecording = async () => {
       recording.value = true
       recOpMode.value = 'click'
       recSwipeStart.value = null
+      recordStuckWarned.value = false
       recordedElements.value = response.data.elements || []
       recordedSteps.value = response.data.steps || []  // 预加载已有步骤！
       recordScript.value = response.data.airtest_script || ''
@@ -2276,12 +2500,19 @@ const openContinueRecording = async () => {
 const refreshRecordPage = async () => {
   isRecordingBusy.value = true
   try {
-    const response = await recordingPage({})
+    // 手动刷新才需要控件列表 + 截图（最重的两项），轮询不需要
+    const response = await recordingPage({ need_elements: 1, need_screenshot: 1 })
     if (response.data.success) {
-      recordedElements.value = response.data.elements || []
-      recordedSteps.value = response.data.steps || []
-      recordScript.value = response.data.airtest_script || ''
-      recordScreenshot.value = response.data.screenshot || ''
+      const data = response.data || {}
+      if (Array.isArray(data.elements)) recordedElements.value = data.elements
+      // 未传 since ⇒ 后端返回全量步骤
+      if (Array.isArray(data.steps)) recordedSteps.value = data.steps
+      recordScript.value = data.airtest_script || ''
+      if (data.screenshot) {
+        recordScreenshot.value = data.screenshot
+        // 手动刷新也计入节流，避免紧接着自动轮询又截一张
+        lastShotAt = Date.now()
+      }
     } else {
       ElMessage.error(response.data.message || '刷新页面失败')
     }
@@ -2378,12 +2609,20 @@ const doRecord = async (payload) => {
   try {
     const response = await recordAction(payload)
     if (response.data.success) {
-      recordedElements.value = response.data.elements || []
-      recordedSteps.value = response.data.steps || []
-      recordScript.value = response.data.airtest_script || ''
+      const data = response.data || {}
+      if (Array.isArray(data.elements)) recordedElements.value = data.elements
+      // 后端只回传「新增的那一步」（+ total），这里追加而不是整体替换：
+      // 每步都回传全量步骤会让 30+ 步时的响应体越来越大，也会让列表整体重渲染。
+      if (data.recorded) {
+        recordedSteps.value = recordedSteps.value.concat([data.recorded])
+      } else if (Array.isArray(data.steps) && data.steps.length) {
+        recordedSteps.value = data.steps
+      }
+      recordScript.value = data.airtest_script || recordScript.value
       // 操作可能改变了页面，更新截图以便在新页面继续点选元素
       if (response.data.screenshot) {
         recordScreenshot.value = response.data.screenshot
+        lastShotAt = Date.now()   // 录完一步刚截过图，轮询不必马上再截
       }
       selectedRecordElement.value = null
       ElMessage.success(response.data.message)
@@ -2475,6 +2714,10 @@ const generateCase = async () => {
       await loadTestCases()
       // 生成用例时会新建 Element，刷新元素下拉框以便打开用例后能看到选中项
       await loadElements()
+      // 生成/更新用例后自动选中它（新建和继续录制都适用），不用再去列表里翻找
+      const generatedId = response.data.case_id
+      const generated = testCases.value.find(tc => tc.id === generatedId)
+      if (generated) await selectTestCase(generated)
     } else {
       ElMessage.error(response.data.message || '生成用例失败')
     }
@@ -2542,11 +2785,11 @@ const onRecordDialogClose = () => {
 
 // 监听引擎切换，加载 Appium/Airtest 数据
 watch(selectedEngine, (newVal) => {
-  // 引擎切换时同步录制引擎：选 Airtest → 录制也走 Airtest；选 Appium → 默认 Appium（用户可切纯 Airtest）
-  if (newVal === 'airtest') {
+  // 引擎切换时同步录制引擎：选 Airtest → 纯 Airtest；选 Appium → **默认纯 Airtest**，
+  // 用户真要经 Appium Server 时再手动点「真机 (Appium)」。
+  // 原因同初值：纯 Airtest 只依赖宿主 adb，Appium Server 不一定开着（本机 4723 常拒绝）。
+  if (newVal === 'airtest' || newVal === 'appium') {
     recordingEngine.value = 'airtest'
-  } else if (newVal === 'appium') {
-    recordingEngine.value = 'appium'
   }
   if (newVal === 'appium' || newVal === 'airtest') {
     loadAppDevicesAndConfigs()
@@ -2968,10 +3211,29 @@ onMounted(async () => {
   margin-bottom: 10px;
   background: white;
   transition: all 0.3s;
+  cursor: pointer;
 }
 
 .step-item:hover {
   border-color: #409eff;
+}
+
+/* 选中态：作为「添加步骤」的插入锚点，必须比 hover 更明显 */
+.step-item.selected {
+  border-color: #409eff;
+  box-shadow: 0 0 0 2px rgba(64, 158, 255, 0.16);
+}
+
+.step-item.selected .step-header {
+  background: #ecf5ff;
+}
+
+.step-item.selected .step-number {
+  box-shadow: 0 0 0 3px rgba(64, 158, 255, 0.25);
+}
+
+.insert-step-btn {
+  color: #409eff;
 }
 
 .step-header {
@@ -3123,6 +3385,18 @@ onMounted(async () => {
 
 .log-item:last-child {
   margin-bottom: 0;
+}
+
+/* 纯文本日志行：后端把 execution_logs 存成换行拼接的纯文本，
+   这里按行等宽展示，保留缩进（步骤分隔、✓/✗ 前缀） */
+.log-text {
+  margin: 0;
+  font-family: Consolas, Monaco, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #303133;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 .log-header {

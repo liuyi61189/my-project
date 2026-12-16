@@ -16,6 +16,7 @@ import os
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Dict, List, Optional, Any
@@ -254,6 +255,12 @@ _STAY_IN_APP_RULE = (
     '需要滚动、返回或切换页签时请在本 App 内完成。）'
 )
 
+#: 固化采样守卫：aiAct 的 prompt 含这些词时说明是复合指令（点击之外还有
+#: 输入/滑动/长按等后续动作），坐标采样后回放只能等价于"点一下"，
+#: 会丢掉其余动作 —— 宁可不固化也不能固化出行为不完整的脚本。
+_ACT_COMPOUND_RE = re.compile(
+    r'输入|填写|键入|录入|滑动|拖动|拖拽|长按|双击|按下|上滑|下滑|左滑|右滑|等待')
+
 
 def _looks_like_app_switch(text: str) -> bool:
     """这一步的意图是否涉及"在本 App 内跳转"。
@@ -301,6 +308,15 @@ def _resolve_template(text: str, context: Dict[str, Any]) -> str:
     return CONTEXT_VAR_PATTERN.sub(_sub, text)
 
 
+class MidsceneAborted(Exception):
+    """用户在执行过程中点了「停止执行」。
+
+    引擎在步骤边界与模型调用边界检查 should_stop 回调，命中即抛出本异常，
+    run() 捕获后立刻返回 aborted 结果 —— 不再继续跑剩余步骤，
+    调用方的 finally（设备释放）随即执行，设备不会一直卡「占用中」。
+    """
+
+
 class MidsceneAppEngine:
     """Midscene 移动端执行引擎（Android 真机 / 模拟器）"""
 
@@ -332,7 +348,9 @@ class MidsceneAppEngine:
                  popup_precheck: Optional[bool] = None,
                  replay_mode: bool = False,
                  model_source: str = MODEL_SOURCE_LEGACY,
-                 log_sink=None):
+                 log_sink=None,
+                 should_stop=None,
+                 frozen_meta=None):
         """
         Args:
             app_config: AppConfig 实例（含 package_name / app_activity）
@@ -379,6 +397,16 @@ class MidsceneAppEngine:
         self.logs: List[str] = []
         # 实时日志回调：每行日志立刻外发（见 __init__ 的 log_sink 说明）
         self._log_sink = log_sink
+        # ⭐ 人工终止回调（2026-12-15）：``fn() -> bool``，True=用户已请求终止。
+        # 之前执行线程完全不读停止信号——stop 接口杀了 Node 也没用：
+        # midscene 的 RPC 客户端会在连接断开时自动重启服务并重试当前调用，
+        # 线程继续把剩余步骤跑完（aiAct 单步最多 40 轮重规划），
+        # 设备的 finally 释放要等整个 run() 结束才执行 → 设备长时间卡「占用中」。
+        # 现在每个步骤前 + 每次模型调用前都检查，命中即抛 MidsceneAborted。
+        self._should_stop_fn = should_stop
+        # 固化环境信息（platform/screen/device）：回放前校验兼容性，
+        # 坐标是设备像素，换平台/分辨率就不适用（见 _validate_replay_meta）
+        self._frozen_meta = frozen_meta if isinstance(frozen_meta, dict) else None
 
     # ---------------- 模型配置 ----------------
     def _load_model_config(self) -> dict:
@@ -560,7 +588,41 @@ class MidsceneAppEngine:
         # 换来的是"改了配置立刻生效"，这个优先级更高。
         self._reset_node_manager()
 
-        self._agent = MidsceneAndroidAgent(device_id, model_config)
+        # ⭐ 设备在位预检（2026-12-15）：手机在「开始执行」之后被拔掉/掉线时，
+        # MidsceneAndroidAgent 的会话创建会一直等设备，线程无限卡死在 connect()，
+        # 执行记录永远「执行中」、设备永远「占用中」。这里先用 adb 快速确认，
+        # 不在位就立刻抛出带明确原因的错误，让执行线程走失败路径释放资源。
+        self._assert_device_present(adb_host, device_id)
+
+        # ⭐ 会话创建看门狗（2026-12-15）：MidsceneAndroidAgent 构造内部
+        #   （appium-adb 初始化 / 设备等待）存在**无超时的阻塞调用**，实测
+        #   设备掉线/adb server 异常时线程会永远卡在 connect()，
+        #   执行记录永远「执行中」、设备永远「占用中」。
+        #   这里把创建放进子线程限时等待：超时立刻抛出明确错误，
+        #   让执行线程走失败路径释放资源。泄漏的创建线程是 daemon，
+        #   且 NodeServiceManager 单例已被 reset，不影响下一次执行。
+        self._agent = None
+        _holder: dict = {}
+
+        def _create_agent():
+            try:
+                _holder['agent'] = MidsceneAndroidAgent(device_id, model_config)
+            except BaseException as exc:  # noqa: BLE001
+                _holder['exc'] = exc
+
+        _timeout = int(os.environ.get('MIDSCENE_CONNECT_TIMEOUT', '180') or 180)
+        _t = threading.Thread(target=_create_agent, daemon=True,
+                              name='midscene-agent-create')
+        _t.start()
+        _t.join(timeout=_timeout)
+        if _t.is_alive():
+            raise RuntimeError(
+                '连接真机超时（>%ds）：Midscene 会话创建无响应。'
+                '常见原因：设备在执行开始后掉线 / adb server 异常。'
+                '请检查设备连接后重新执行。' % _timeout)
+        if 'exc' in _holder:
+            raise _holder['exc']
+        self._agent = _holder['agent']
         self._page = self._agent  # 兼容下方 step/playground 逻辑，统一用 self._page
         self._log("已连接设备 %s", device_id)
         return self._page
@@ -1222,6 +1284,9 @@ class MidsceneAppEngine:
         """执行整条用例的 steps，返回执行结果摘要。"""
         if self._page is None:
             self.connect()
+        # ⭐ 回放兼容性校验（2026-12-16）：固化坐标绑定当时的平台+屏幕分辨率，
+        #    不匹配时自动关闭回放（改走 AI 探索，跑通后重新固化）。
+        self._validate_replay_meta()
         # 展开业务动作引用（Prompt 与代码分离）
         steps = self._resolve_business_refs(steps)
         # 多行 prompt 拆成多个步骤（见 _explode_multiline_steps 的事故说明）
@@ -1333,8 +1398,24 @@ class MidsceneAppEngine:
         total = len(steps)
         failed_step = None
         for idx, step in enumerate(steps):
+            # ⭐ 步骤边界的中断检查点（2026-12-15）：用户点了「停止执行」后，
+            # 不再执行剩余步骤，立刻结束本次 run —— 设备释放的 finally 才能及时跑。
+            try:
+                self._check_aborted(idx)
+            except MidsceneAborted as ab:
+                result['status'] = 'aborted'
+                result['error'] = '已被人工终止执行'
+                self._log('[终止] %s（剩余 %d 步未执行）', ab, total - idx)
+                return result
             step_started = time.time()
-            step_result = self._run_step(step, idx)
+            try:
+                step_result = self._run_step(step, idx)
+            except MidsceneAborted as ab:
+                # 步骤内部（如弹窗重试的再入）抛出的中断同样要立刻终止
+                result['status'] = 'aborted'
+                result['error'] = '已被人工终止执行'
+                self._log('[终止] %s（步骤 %d 中断）', ab, idx + 1)
+                return result
 
             # 随机弹窗（权限请求 / 隐私协议 / 开屏广告 ……）随时可能冒出来，
             # 一旦挡住目标元素这一步就会失败。这里做「关弹窗 + 重试」，
@@ -1358,7 +1439,13 @@ class MidsceneAppEngine:
                 if dismiss_popups(self._popup_adapter()) == 0:
                     self._log('[步骤 %d] 未发现弹窗，不再重试', idx + 1)
                     break
-                step_result = self._run_step(step, idx)
+                try:
+                    step_result = self._run_step(step, idx)
+                except MidsceneAborted as ab:
+                    result['status'] = 'aborted'
+                    result['error'] = '已被人工终止执行'
+                    self._log('[终止] %s（步骤 %d 中断）', ab, idx + 1)
+                    return result
                 if step_result.get('status') != 'failed':
                     self._log('[步骤 %d] 关闭弹窗后重试成功', idx + 1)
                     break
@@ -1495,7 +1582,53 @@ class MidsceneAppEngine:
             return True
         return bool(str(step.get('prompt') or '').strip())
 
+    def _assert_device_present(self, adb_host, device_id):
+        """连接前确认设备真的在 adb server 上（掉线快速失败，不阻断无限等待）。
+
+        预检本身出错（adb 不存在、超时等）只记 warning 不阻断 —— 宁可让
+        后续连接自己报错，也不能因为预检抖动把正常执行拦下来。
+        """
+        try:
+            import subprocess
+            cmd = ['adb']
+            if adb_host:
+                host, _, port = (adb_host if ':' in adb_host
+                                 else adb_host + ':5037').rpartition(':')
+                cmd += ['-H', host, '-P', str(port)]
+            cmd += ['-s', device_id, 'get-state']
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            state = (r.stdout or '').strip()
+            if r.returncode != 0 or state != 'device':
+                raise RuntimeError(
+                    '设备 %s 当前不在 adb server 上（状态：%s）。'
+                    '请检查手机 USB 连接 / 无线调试是否仍在线，'
+                    '设备恢复后重新执行。'
+                    % (device_id, state or (r.stderr or '').strip()[:80] or '无'))
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('[Midscene] 设备在位预检失败（不阻断，继续尝试连接）: %s', exc)
+
+    def _check_aborted(self, where=''):
+        """人工终止检查点：should_stop 回调命中即抛 MidsceneAborted。
+
+        未设置回调（Playground 等调用方）时恒为 False，零开销。
+        """
+        fn = getattr(self, '_should_stop_fn', None)
+        if fn:
+            try:
+                if fn():
+                    raise MidsceneAborted('用户已请求终止执行')
+            except MidsceneAborted:
+                raise
+            except Exception:  # noqa: BLE001
+                pass  # 回调自身出错绝不能影响执行
+        return False
+
     def _run_step(self, step: dict, idx: int) -> Dict[str, Any]:
+        # ⭐ 中断检查点：本步开始前。用户在上一步执行期间点了「停止」，
+        # 这里立刻抛出，不再驱动任何模型调用。
+        self._check_aborted('步骤%d开始前' % (idx + 1))
         action = step.get('action', 'aiAct')
         name = step.get('name', '步骤%d' % (idx + 1))
         raw_prompt = step.get('prompt', '')
@@ -1578,7 +1711,23 @@ class MidsceneAppEngine:
                     # 不必靠猜（实测模型对「底部黄历」这种描述会定位失败）。
                     tap_ok = True
                     try:
-                        self._page.ai_tap(self._with_entry_hint(target, position))
+                        # ⭐ 固化采样（2026-12-15）：AI 模式下先 aiLocate 拿目标坐标。
+                        # 采到 → 记入 step_result['location'] 并**按坐标直点**
+                        # （等价于 ai_tap 内部的"定位→点击"，少一次重复定位调用）；
+                        # 采不到（定位失败/返回无坐标）→ 原样回落 ai_tap。
+                        # 坐标供 views._freeze_case_steps 在跑通后写回用例，
+                        # 之后执行走纯坐标回放 —— 之前引擎从不采坐标，
+                        # 固化永远缺坐标不生效，用例每次重跑都烧 token 走 AI 探索。
+                        sampled = self._sample_locate_coords(
+                            self._with_entry_hint(target, position))
+                        if sampled is not None:
+                            step_result['location'] = {'center': sampled}
+                            self._log('[固化采样] 步骤 %d 目标坐标 (%d, %d)，按坐标直点',
+                                      idx + 1, sampled[0], sampled[1])
+                            self._replay_tap({
+                                'center_x': sampled[0], 'center_y': sampled[1]})
+                        else:
+                            self._page.ai_tap(self._with_entry_hint(target, position))
                         self._count_model_use(prompt)
                         # ⭐ 点击后校验页面是否真的变了。
                         #
@@ -1613,12 +1762,30 @@ class MidsceneAppEngine:
                 if self.replay_mode and self._step_has_coords(step):
                     self._replay_input(step, value)
                 else:
+                    # 固化采样：输入框定位（执行前采，避免键盘弹出改变布局后失准）。
+                    # 采到坐标记入 location；输入本身仍走 ai_input（中文输入
+                    # 必须走模型路径，adb input text 不支持中文）。
+                    sampled = self._sample_locate_coords(
+                        step.get('selector_hint') or prompt)
+                    if sampled is not None:
+                        step_result['location'] = {'center': sampled}
+                        self._log('[固化采样] 步骤 %d 输入框坐标 (%d, %d)',
+                                  idx + 1, sampled[0], sampled[1])
                     self._page.ai_input(step.get('selector_hint') or prompt, value)
                     self._count_model_use(prompt)
             elif action == 'aiAct':
                 if self.replay_mode and self._step_has_coords(step):
                     self._replay_tap(step)
                 else:
+                    # 固化采样：只对"单次点击"类 prompt 采样 —— aiAct 的回放
+                    # 语义是"按坐标点一下"，复合指令（含输入/滑动/长按等）
+                    # 固化坐标后回放会丢掉其余动作，宁可不固化也不能固化错。
+                    if not _ACT_COMPOUND_RE.search(prompt):
+                        sampled = self._sample_locate_coords(prompt)
+                        if sampled is not None:
+                            step_result['location'] = {'center': sampled}
+                            self._log('[固化采样] 步骤 %d 目标坐标 (%d, %d)',
+                                      idx + 1, sampled[0], sampled[1])
                     self._page.ai_action(prompt)
                     self._count_model_use(prompt)
             elif action == 'aiQuery':
@@ -1913,6 +2080,50 @@ class MidsceneAppEngine:
         if not m:
             return None
         return int(m.group(1)), int(m.group(2))
+
+    def _validate_replay_meta(self):
+        """回放前校验固化环境兼容性（2026-12-16）。
+
+        固化坐标是**绝对设备像素**（Android）或逻辑点（iOS），换平台 / 换分辨率 /
+        横竖屏都会错位。AICase.steps_frozen_meta 记录了固化时的平台+屏幕，
+        与当前设备不一致时关闭回放模式（改走 AI 探索，跑通后重新固化），
+        绝不拿不兼容的坐标硬点。旧固化数据没有 meta 字段，也按不兼容处理。
+        """
+        if not self.replay_mode:
+            return
+        meta = self._frozen_meta
+        reason = ''
+        if not isinstance(meta, dict) or not meta:
+            reason = '旧固化数据缺少环境信息'
+        elif (meta.get('platform') or '').strip().lower() != 'android':
+            reason = '固化平台为 %s（当前为 android）' % (meta.get('platform') or '未知')
+        else:
+            meta_screen = str(meta.get('screen') or '').strip()
+            cur = self._screen_size()
+            cur_screen = '%dx%d' % (int(cur[0]), int(cur[1])) if cur else ''
+            if meta_screen and cur_screen and meta_screen.lower() != cur_screen.lower():
+                reason = '固化时屏幕 %s，当前设备 %s' % (meta_screen, cur_screen)
+        if reason:
+            self.replay_mode = False
+            self._log('[固化] ✗ 固化坐标不兼容（%s）→ 本次改走 AI 探索模式，'
+                      '跑通后按当前设备重新固化', reason)
+
+    def frozen_env_meta(self):
+        """当前执行环境，供 _freeze_case_steps 写入 AICase.steps_frozen_meta。"""
+        screen = ''
+        try:
+            sz = self._screen_size()
+            if sz:
+                screen = '%dx%d' % (int(sz[0]), int(sz[1]))
+        except Exception:  # noqa: BLE001
+            pass
+        dev = getattr(self, 'device', None)
+        return {
+            'platform': 'android',
+            'screen': screen,
+            'device_id': getattr(dev, 'id', None),
+            'device_name': getattr(dev, 'name', '') or '',
+        }
 
     def _tab_tap_by_coords(self, target):
         """按「均分导航栏」推算 target 的坐标并点击。
@@ -2310,6 +2521,39 @@ class MidsceneAppEngine:
             return True
         except (TypeError, ValueError):
             return False
+
+    def _sample_locate_coords(self, target):
+        """固化采样：用 aiLocate 定位 target，返回 [cx, cy] 或 None。
+
+        只读不点，任何失败都吞掉返回 None（调用方继续走原 AI 路径），
+        采样失败绝不能影响执行本身 —— 固化是锦上添花，不是执行前提。
+        返回的坐标最终由 views._freeze_case_steps 写回用例 steps
+        （step_result['location'] = {'center': [cx, cy]}）。
+        """
+        try:
+            data = self._page.ai_locate(target)
+        except Exception as exc:  # noqa: BLE001
+            self._log('[固化采样] aiLocate 未命中（%s），不影响执行',
+                      str(exc).splitlines()[0][:100])
+            return None
+        center = None
+        if isinstance(data, dict):
+            center = data.get('center')
+        if isinstance(center, (list, tuple)) and len(center) >= 2:
+            try:
+                return [int(center[0]), int(center[1])]
+            except (TypeError, ValueError):
+                return None
+        if isinstance(center, dict):
+            x, y = center.get('x'), center.get('y')
+            if x is not None and y is not None:
+                try:
+                    return [int(x), int(y)]
+                except (TypeError, ValueError):
+                    return None
+        self._log('[固化采样] aiLocate 返回无坐标（data=%s）',
+                  str(data)[:100])
+        return None
 
     @staticmethod
     def _count_model_use(prompt: str = ''):

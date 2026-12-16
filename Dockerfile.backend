@@ -29,7 +29,7 @@
 # (The dependency layers that used to live here are preserved in git history and in
 #  Dockerfile.backend-base.)
 
-FROM testhub-backend-base:20261010
+FROM testhub-backend-base:20261215
 
 # 复制项目代码
 COPY . .

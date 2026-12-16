@@ -1405,3 +1405,31 @@ export function discoverAppDevice(data) {
     data
   })
 }
+
+// ---- AI 流程编排（业务函数 + 代码控制流转；与 AI 用例完全并行的新线路） ----
+
+// 业务函数库（只读，自动发现 ai_flows/ 下的 flow_xxx(ctx)）
+export function getAiFlowFunctions() {
+  return request({
+    url: '/ui-automation/ai-flows/functions/',
+    method: 'get'
+  })
+}
+
+// 共用生成模板（平台内/平台外生成读同一份 GENERATION_TEMPLATE.md）
+export function getAiFlowTemplate() {
+  return request({
+    url: '/ui-automation/ai-flows/generation-template/',
+    method: 'get'
+  })
+}
+
+// 自然语言 → 生成业务函数代码草稿（只生成不落库，人工确认后放仓库试跑）
+export function generateAiFlowFunction(data) {
+  return request({
+    url: '/ui-automation/ai-flows/generate/',
+    method: 'post',
+    data,
+    timeout: 180000
+  })
+}

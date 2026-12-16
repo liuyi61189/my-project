@@ -546,6 +546,12 @@ const routes = [
         component: () => import('@/views/ui-automation/ai/ApkRegression.vue')
       },
       {
+        // AI 流程编排（流程编排新线）：业务函数库 + 自然语言生成 + 共用模板
+        path: 'ai-flows',
+        name: 'AIFlowList',
+        component: () => import('@/views/ui-automation/ai/AIFlowList.vue')
+      },
+      {
         // AI 智能模式专属模型配置（独立表，与 /configuration/ai-mode 互不影响）
         path: 'model-config',
         name: 'AiModeModelConfig',

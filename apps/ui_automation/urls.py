@@ -50,6 +50,7 @@ from .pipeline_views import AppPipelineRunViewSet
 from . import apk_views
 from . import apk_context_views
 from . import ai_mode_config_views
+from . import ai_flow_views
 
 router = DefaultRouter()
 router.register(r'dashboard', UiDashboardViewSet, basename='dashboard')
@@ -140,6 +141,12 @@ urlpatterns = [
          name='apk-context-preview'),
     path('apk-regression/runs/<int:pk>/yaml/', apk_views.run_yaml, name='apk-run-yaml'),
     path('apk-regression/runs/<int:pk>/report/', apk_views.run_report, name='apk-run-report'),
+
+    # ---- AI 流程编排（业务函数 + 代码控制流转；与 AI 用例完全并行的新线路） ----
+    path('ai-flows/functions/', ai_flow_views.flow_functions, name='ai-flow-functions'),
+    path('ai-flows/generation-template/', ai_flow_views.generation_template,
+         name='ai-flow-generation-template'),
+    path('ai-flows/generate/', ai_flow_views.generate_flow_function, name='ai-flow-generate'),
 
     # ---- AI 智能模式专属模型配置（独立表 ui_ai_mode_model_configs，与 AIModelConfig 互不影响） ----
     path('ai-mode-models/roles/', ai_mode_config_views.role_meta, name='ai-mode-model-roles'),

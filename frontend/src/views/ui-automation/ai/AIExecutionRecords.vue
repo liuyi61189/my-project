@@ -222,7 +222,7 @@
 import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete } from '@element-plus/icons-vue'
-import { getAIExecutionRecords, batchDeleteAIExecutionRecords, stopAITask } from '@/api/ui_automation'
+import { getAIExecutionRecords, getAIExecutionRecordDetail, batchDeleteAIExecutionRecords, stopAITask } from '@/api/ui_automation'
 import AIExecutionReport from './AIExecutionReport.vue'
 
 const records = ref([])
@@ -363,9 +363,18 @@ const stopExecution = async (row) => {
   }
 }
 
-const viewDetail = (row) => {
+const viewDetail = async (row) => {
+  // 列表接口是轻量序列化器（不含日志/截图，2026-12-15 起），
+  // 抽屉里的日志先展示空态，再用详情接口补齐完整数据。
   currentRecord.value = row
   showDetailDialog.value = true
+  try {
+    const res = await getAIExecutionRecordDetail(row.id)
+    if (res?.data) currentRecord.value = res.data
+  } catch (e) {
+    // 详情拉取失败时保留列表行数据（缺日志），不阻断查看
+    console.warn('加载执行详情失败', e)
+  }
 }
 
 // 查看报告

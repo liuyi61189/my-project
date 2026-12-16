@@ -247,6 +247,10 @@
               <el-icon><Collection /></el-icon>
               <span>公共步骤库</span>
             </el-menu-item>
+            <el-menu-item index="/ai-intelligent-mode/ai-flows">
+              <el-icon><Connection /></el-icon>
+              <span>AI 流程编排</span>
+            </el-menu-item>
             <el-menu-item index="/ai-intelligent-mode/element-picker">
               <el-icon><Aim /></el-icon>
               <span>元素拾取器</span>
@@ -498,6 +502,7 @@ const breadcrumbTitle = computed(() => {
     '/ai-intelligent-mode/testing': 'AI 智能测试',
     '/ai-intelligent-mode/cases': 'AI 用例管理',
     '/ai-intelligent-mode/business-actions': '公共步骤库',
+    '/ai-intelligent-mode/ai-flows': 'AI 流程编排',
     '/ai-intelligent-mode/element-picker': '元素拾取器',
     '/ai-intelligent-mode/midscene-playground': 'Midscene Playground',
     '/ai-intelligent-mode/apk-regression': 'APK 智能回归',

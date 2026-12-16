@@ -994,6 +994,51 @@ const handlers = {
     return { ok: true, x: x, y: y };
   },
 
+  /**
+   * 单次受控滑动（不走 AI、不产生多步滚动）。
+   *
+   * 背景：iOS 引擎原先没有独立 swipe 方法，流程编排的 ai_swipe 只能退化成
+   * aiAct 自然语言手势 —— 视觉模型可能连滑多次，把页面一路滑进信息流
+   * （2026-12-16 万年历周视图实测：月视图上滑后直接滚到「今日运势」）。
+   * 这里直接调用 @midscene/ios device 的坐标滑动（swipePoint 已做多版本兼容），
+   * 方向按屏幕逻辑尺寸换算，姿态用较长 duration 降低惯性滑动。
+   */
+  async swipe(params) {
+    const s = getSession(params.sessionId);
+    const dir = String(params.direction || 'up').toLowerCase();
+    const size = await deviceLogicalSize(s);
+    if (!size) throw new Error('无法获取屏幕逻辑尺寸，不能执行 swipe');
+    const w = size.width;
+    const h = size.height;
+    const dur = Math.max(200, parseInt(params.duration || 600, 10) || 600);
+    const cx = Math.round(w / 2);
+    const cy = Math.round(h / 2);
+    let from;
+    let to;
+    if (Array.isArray(params.from) && Array.isArray(params.to)) {
+      // 可选自定义起止点（屏幕比例 0~1，如 from:[0.5,0.2] to:[0.5,0.45]）
+      from = [Math.round(w * Number(params.from[0])), Math.round(h * Number(params.from[1]))];
+      to = [Math.round(w * Number(params.to[0])), Math.round(h * Number(params.to[1]))];
+    } else if (dir === 'up') {
+      from = [cx, Math.round(h * 0.70)];
+      to = [cx, Math.round(h * 0.40)];
+    } else if (dir === 'down') {
+      from = [cx, Math.round(h * 0.40)];
+      to = [cx, Math.round(h * 0.70)];
+    } else if (dir === 'left') {
+      from = [Math.round(w * 0.72), cy];
+      to = [Math.round(w * 0.28), cy];
+    } else if (dir === 'right') {
+      from = [Math.round(w * 0.28), cy];
+      to = [Math.round(w * 0.72), cy];
+    } else {
+      throw new Error('swipe 的 direction 仅支持 up/down/left/right: ' + dir);
+    }
+    log('swipe ' + dir + ': ' + from.join(',') + ' -> ' + to.join(','));
+    await swipePoint(s.device, from[0], from[1], to[0], to[1], dur);
+    return { ok: true, from: from, to: to };
+  },
+
   async inputText(params) {
     const s = getSession(params.sessionId);
     const text = params.text == null ? '' : String(params.text);

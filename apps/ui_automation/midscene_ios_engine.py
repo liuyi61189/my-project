@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -60,6 +61,13 @@ SERVICE_DIR = os.environ.get(
 PORT_FILE = '/root/.midscene/ios/service.json'
 
 SERVICE_SCRIPT = 'service.js'
+#: 随仓库部署的 Node 服务源码目录（service.js / package.json）。
+#: 运行时母版在容器卷 /root/.midscene/ios/node_service —— 卷在 Docker Recreate/
+#: 换机器时可能是空的（2026-12-16 实测 iOS 首次执行报「Node 服务脚本缺失」），
+#: 所以 _ensure_service 发现缺失时自动从这里补，而不是直接报错让用户手动 docker cp。
+REPO_NODE_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'midscene_ios_node')
+SERVICE_SEED_FILES = ('service.js', 'package.json')
 NPM_INSTALL_TIMEOUT = 900  # 首次 npm install 最多等 15 分钟
 SERVICE_START_TIMEOUT = 120
 
@@ -133,7 +141,7 @@ class MidsceneIOSEngine:
 
     def __init__(self, wda_host='', wda_port=8100, model_config=None,
                  ai_action_context='', default_bundle_id='',
-                 auto_dismiss_popup=None, replay_mode=False):
+                 auto_dismiss_popup=None, replay_mode=False, frozen_meta=None):
         self.wda_host = (wda_host or '').strip()
         self.wda_port = int(wda_port or 8100)
         self.model_config = model_config or load_midscene_model_config()
@@ -151,6 +159,9 @@ class MidsceneIOSEngine:
         # 纯坐标回放：用例已固化过，每个 aiTap/aiAct/aiInput 都用上次采到的
         # 坐标直接点，不调模型。任何一步失败由调用方降级回 AI 模式重跑。
         self.replay_mode = bool(replay_mode)
+        # 固化环境信息（platform/screen/device）：回放前校验兼容性（见
+        # _validate_replay_meta）。iOS 坐标是逻辑点，与 Android 像素不通用。
+        self._frozen_meta = frozen_meta if isinstance(frozen_meta, dict) else None
         self.logs = []
         self._session_id = None
         self._port = None
@@ -203,9 +214,25 @@ class MidsceneIOSEngine:
         os.makedirs(SERVICE_DIR, exist_ok=True)
         script = os.path.join(SERVICE_DIR, SERVICE_SCRIPT)
         if not os.path.exists(script):
+            # 自愈：从随仓库部署的 midscene_ios_node 复制 service.js / package.json。
+            # 卷（/root/.midscene）在容器重建/新机器上可能为空，源码又不在卷里，
+            # 之前直接报错要求「手动 docker cp」——用户没法做也不该做。
+            copied = []
+            try:
+                for name in SERVICE_SEED_FILES:
+                    src = os.path.join(REPO_NODE_DIR, name)
+                    if os.path.exists(src):
+                        shutil.copy2(src, os.path.join(SERVICE_DIR, name))
+                        copied.append(name)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('[MidsceneIOS] 复制 Node 服务脚本失败: %s', exc)
+            if copied:
+                self._log('已从仓库补齐 Node 服务文件: %s', ', '.join(copied))
+        if not os.path.exists(script):
             raise MidsceneIOSServiceError(
-                'Node 服务脚本缺失: %s。请把 apps/ui_automation/midscene_ios_node/service.js '
-                '复制到容器内该目录。' % script)
+                'Node 服务脚本缺失: %s（仓库源目录 %s 里也没有 service.js）。'
+                '请确认部署包含 apps/ui_automation/midscene_ios_node/。'
+                % (script, REPO_NODE_DIR))
 
         if not os.path.isdir(os.path.join(SERVICE_DIR, 'node_modules')):
             self._log('首次使用，安装 @midscene/ios（约 1-3 分钟）...')
@@ -214,9 +241,18 @@ class MidsceneIOSEngine:
                 raise MidsceneIOSServiceError(
                     '未找到 npm-cli.js，无法安装 @midscene/ios。')
             try:
+                # ⚠️ 必须把 node 所在目录加进 PATH（2026-12-16 实测）：
+                #    @midscene/ios 依赖 sharp，其 postinstall 脚本会执行
+                #    `sh -c node install/check.js` —— 我们的 node 在
+                #    /root/.midscene/node_runtime/bin，不在系统 PATH 里，
+                #    不加就会 npm error `sh: 1: node: not found`。
+                npm_env = dict(os.environ)
+                node_dir = os.path.dirname(node)
+                npm_env['PATH'] = node_dir + os.pathsep + npm_env.get('PATH', '')
                 proc = subprocess.run(
                     [node, npm_cli, 'install', '--no-audit', '--no-fund'],
-                    cwd=SERVICE_DIR, capture_output=True, timeout=NPM_INSTALL_TIMEOUT)
+                    cwd=SERVICE_DIR, capture_output=True,
+                    timeout=NPM_INSTALL_TIMEOUT, env=npm_env)
             except subprocess.TimeoutExpired:
                 raise MidsceneIOSServiceError('npm install @midscene/ios 超时')
             if proc.returncode != 0:
@@ -310,6 +346,9 @@ class MidsceneIOSEngine:
         self._session_id = res.get('sessionId')
         self._log('iOS 会话已建立: %s', self._session_id)
         self._load_screen_size()
+        # ⭐ 回放兼容性校验（2026-12-16）：固化坐标绑定固化时的平台+逻辑分辨率，
+        #    不一致（如拿 Android 固化的坐标跑 iOS）自动关闭回放改走 AI。
+        self._validate_replay_meta()
         return self._session_id
 
     def _load_screen_size(self):
@@ -324,6 +363,43 @@ class MidsceneIOSEngine:
         except Exception as exc:  # noqa: BLE001
             self._log('取屏幕尺寸失败，按 %dx%d 兜底: %s',
                       self.SCREEN_W, self.SCREEN_H, str(exc)[:120])
+
+    def _validate_replay_meta(self):
+        """回放前校验固化环境兼容性（2026-12-16）。
+
+        固化坐标绑定固化时的平台 + 逻辑分辨率（iOS 是逻辑点，Android 是设备
+        像素，两者完全不通用）。不匹配/旧固化缺 meta -> 关闭回放改走 AI 探索，
+        跑通后按当前设备重新固化。必须在 _load_screen_size() 之后调用。
+        """
+        if not self.replay_mode:
+            return
+        meta = self._frozen_meta
+        reason = ''
+        if not isinstance(meta, dict) or not meta:
+            reason = '旧固化数据缺少环境信息'
+        elif (meta.get('platform') or '').strip().lower() != 'ios':
+            reason = '固化平台为 %s（当前为 ios）' % (meta.get('platform') or '未知')
+        else:
+            meta_screen = str(meta.get('screen') or '').strip()
+            cur_screen = ('%dx%d' % (self.SCREEN_W, self.SCREEN_H)
+                          if self._screen_size_known else '')
+            if meta_screen and cur_screen and meta_screen.lower() != cur_screen.lower():
+                reason = '固化时屏幕 %s，当前设备 %s' % (meta_screen, cur_screen)
+        if reason:
+            self.replay_mode = False
+            self._log('[固化] ✗ 固化坐标不兼容（%s）→ 本次改走 AI 探索模式，'
+                      '跑通后按当前设备重新固化', reason)
+
+    def frozen_env_meta(self):
+        """当前执行环境，供 _freeze_case_steps 写入 AICase.steps_frozen_meta。"""
+        screen = ('%dx%d' % (self.SCREEN_W, self.SCREEN_H)
+                  if self._screen_size_known else '')
+        return {
+            'platform': 'ios',
+            'screen': screen,
+            'device_id': None,
+            'device_name': '',
+        }
 
     def close(self):
         if not self._session_id:

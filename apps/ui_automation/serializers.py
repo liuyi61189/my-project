@@ -880,6 +880,32 @@ class AICaseSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
+class AIExecutionRecordListSerializer(serializers.ModelSerializer):
+    """列表页轻量序列化器（2026-12-15）。
+
+    全量序列化器会把 logs / steps_completed（每步截图 base64）/ screenshots_sequence
+    全部带出来，一页 20 条实测 160MB —— 前端/代理直接被压垮，反复弹「服务器错误」。
+    列表页实际只用到：状态、时间、耗时、replay_mode、模型消耗、task_description；
+    日志与截图由详情接口（retrieve）按需加载。
+    """
+    project_name = serializers.CharField(source='project.name', read_only=True)
+    ai_case_name = serializers.CharField(source='ai_case.name', read_only=True)
+    executed_by_name = serializers.CharField(source='executed_by.username', read_only=True)
+
+    class Meta:
+        model = AIExecutionRecord
+        fields = [
+            'id', 'project_id', 'project_name', 'ai_case_id', 'ai_case_name', 'case_name',
+            'task_description',
+            'execution_mode', 'status', 'start_time', 'end_time', 'duration',
+            'executed_by_name', 'error_message', 'gif_path',
+            'model_calls', 'prompt_tokens', 'completion_tokens',
+            'tokens_estimated', 'replay_mode',
+            'replay_degraded', 'replay_fail_reason',
+            'batch_id', 'batch_index', 'batch_total', 'device_name',
+        ]
+
+
 class AIExecutionRecordSerializer(serializers.ModelSerializer):
     project = UiProjectSerializer(read_only=True)
     ai_case = AICaseSerializer(read_only=True)

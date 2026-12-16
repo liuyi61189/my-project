@@ -1190,6 +1190,16 @@ class AICase(models.Model):
         null=True, blank=True, verbose_name='步骤固化时间',
         help_text='非空表示 steps 里已带坐标，执行时走纯坐标回放（不调用视觉模型）'
     )
+    # 固化时的运行环境：{'platform': 'android'/'ios', 'screen': 'WxH',
+    # 'device_id': ..., 'device_name': ...}（2026-12-16 起写入）
+    # 坐标是**绝对像素/逻辑点**：Android 是设备像素（如 1220x2712），iOS 是
+    # 逻辑点（如 393x852）；换平台 / 换分辨率 / 横竖屏都会错位。
+    # 执行前会把当前设备的环境与本字段比对，不匹配时不走回放（改 AI 探索，
+    # 跑通后按新环境重新固化）。为空 = 旧固化数据，视为不兼容。
+    steps_frozen_meta = models.JSONField(
+        null=True, blank=True, verbose_name='固化环境信息',
+        help_text='固化坐标时的平台/屏幕分辨率/设备，用于回放前兼容性校验'
+    )
     created_at = models.DateTimeField(auto_now_add=True, verbose_name='创建时间')
     updated_at = models.DateTimeField(auto_now=True, verbose_name='更新时间')
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, verbose_name='创建者')

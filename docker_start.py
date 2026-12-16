@@ -92,6 +92,19 @@ if not cur.fetchone():
 else:
     print('abort_requested already exists')
 
+# 确保 ui_ai_cases.steps_frozen_meta（固化环境信息 JSON）列存在（2026-12-16）。
+# 旧固化记录该列为 NULL -> 视为环境未知/不兼容，执行时自动改走 AI 探索。
+cur.execute(
+    "SELECT 1 FROM information_schema.columns "
+    "WHERE table_schema = DATABASE() AND table_name = 'ui_ai_cases' "
+    "AND column_name = 'steps_frozen_meta'",
+)
+if not cur.fetchone():
+    cur.execute('ALTER TABLE ui_ai_cases ADD COLUMN steps_frozen_meta JSON NULL')
+    print('ensured column steps_frozen_meta on ui_ai_cases')
+else:
+    print('steps_frozen_meta already exists')
+
 # 确保 ui_projects 的项目级弹窗策略列存在（2026-10-29）。
 # 弹窗（权限/协议/广告）逐用例配置易漏，改为项目级配一次长期有效；
 # 用例级 AICase.auto_dismiss_popup 仍可覆盖。

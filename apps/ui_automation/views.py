@@ -52,7 +52,7 @@ from .serializers import (
     TestCaseSerializer, TestCaseStepSerializer, TestCaseExecutionSerializer, TestCaseRunSerializer,
     OperationRecordSerializer,
     UiScheduledTaskSerializer, UiNotificationLogSerializer, UiTaskNotificationSettingSerializer,
-    AICaseSerializer, AIExecutionRecordSerializer,
+    AICaseSerializer, AIExecutionRecordSerializer, AIExecutionRecordListSerializer,
     AppDeviceSerializer, AppConfigSerializer, BusinessActionSerializer
 )
 from .operation_logger import log_operation
@@ -1812,17 +1812,24 @@ class TestCaseViewSet(viewsets.ModelViewSet):
 
                                 # element 字段兼容：录制存储可能是 'element' 或 'element_data'
                                 el = step_info.get('element_data') or step_info.get('element')
-                                # 自动捕获步骤的坐标可能在顶层
-                                if el is None or (not el.get('center_x') and not el.get('center_y')):
+                                if el is None:
+                                    el = {}
+                                # 自动捕获步骤的坐标只在 step 顶层（元素本身没有坐标字段）。
+                                # ⚠️ 这里**合并**坐标，不能整个替换成坐标元素：替换会把
+                                # locator_strategy/value/name 一起丢掉，回放日志/断言里就只剩
+                                # "坐标(x,y)"，录到的控件等于白识别（2026-12-14）。
+                                if not el.get('center_x') and not el.get('center_y'):
                                     cx = step_info.get('center_x')
                                     cy = step_info.get('center_y')
                                     if cx is not None and cy is not None:
-                                        el = {'center_x': cx, 'center_y': cy,
-                                              'locator_strategy': 'coordinate',
-                                              'value': f'{cx},{cy}',
-                                              'name': f'坐标({cx},{cy})'}
-                                    elif el is None:
-                                        el = {}
+                                        el = dict(el)
+                                        el.update({'center_x': cx, 'center_y': cy})
+                                        if not el.get('locator_strategy'):
+                                            el['locator_strategy'] = 'coordinate'
+                                        if not el.get('value'):
+                                            el['value'] = f'{cx},{cy}'
+                                        if not el.get('name'):
+                                            el['name'] = f'坐标({cx},{cy})'
 
                                 step_data = {
                                     'step_number': i,
@@ -1942,6 +1949,12 @@ class TestCaseViewSet(viewsets.ModelViewSet):
                         }]
                     }, status=status.HTTP_400_BAD_REQUEST)
 
+                # 偏移即终止（2026-12-15 用户要求）：执行中出现 ⚠ 页面偏移警告
+                # （元素定位失败回退录制坐标 / 滑动锚点偏差超限）立即停止，
+                # 避免继续跑完产生一串"成功"的垃圾步骤。请求可传 stop_on_drift=false 关闭。
+                # 注意：线程内不能访问 request，必须在进入线程前读取。
+                stop_on_drift = request.data.get('stop_on_drift', True)
+
                 try:
                     from apps.app_automation.models import AppDevice as AutoAppDevice
                     _raw_device = AutoAppDevice.objects.get(device_id=device_id)
@@ -1975,6 +1988,20 @@ class TestCaseViewSet(viewsets.ModelViewSet):
 
                 def run_airtest_test():
                     aborted = False
+
+                    # ⭐ 边执行边落库。
+                    # 2026-12-14 线上复盘：原实现只在**全部跑完**才 save 一次，
+                    # 于是"连接中 / Poco 初始化卡住"期间前端「执行日志」永远空白，
+                    # 执行记录也只是 status=running，用户只能看到「执行中…」转圈，
+                    # 根本判断不出是连不上、初始化卡住、还是某一步卡住。
+                    def _flush_logs():
+                        try:
+                            execution.execution_logs = '\n'.join(execution_logs)
+                            execution.step_results = step_results
+                            execution.save(update_fields=['execution_logs', 'step_results'])
+                        except Exception:
+                            pass
+
                     try:
                         _adb_host = getattr(device, 'adb_host', None) or None
                         at_engine = AirtestRecordingEngine(
@@ -1984,20 +2011,47 @@ class TestCaseViewSet(viewsets.ModelViewSet):
                             wda_url=get_appium_server_url(device),
                             adb_host=_adb_host,
                         )
+                        execution_logs.append("========== Airtest 引擎初始化 ==========")
+                        execution_logs.append(
+                            f"正在连接设备: {device.name} ({device.udid}) adb={at_engine.adb_host}:{at_engine.adb_port}")
+                        execution_logs.append("（Poco 初始化最长等待 %ds，超时会自动降级为 uiautomator dump）"
+                                              % at_engine.POCO_INIT_TIMEOUT)
+                        _flush_logs()
+
                         at_engine.connect()
 
-                        # 启动被测应用
+                        if at_engine.poco is not None:
+                            poco_state = '已就绪'
+                        elif not getattr(at_engine, 'POCO_ENABLED', True):
+                            # 默认关闭（原因见 airtest_engine.connect 说明：pocoservice 会自行重启，
+                            # 重启期间 input tap 被卡 >15s）。这里不是降级，是刻意选择。
+                            poco_state = '已按默认关闭，使用 uiautomator dump + 坐标点击（正常路径）'
+                        else:
+                            poco_state = '初始化失败，已降级为 uiautomator dump（功能可用，速度略慢）'
+                        execution_logs.append('设备定位方式: ' + poco_state)
+                        _flush_logs()
+
+                        # 启动被测应用 + 等主界面就绪（含开屏广告自动跳过）。
+                        # ⚠️ 不能依赖用例里的 launch_app 步骤触发 _wait_app_ready：
+                        # 「继续录制」重建的用例没有启动步骤（2026-12-15 执行 #163：
+                        # 闪屏+开屏广告期前 4 步盲操作、第 8 步起整条错位，
+                        # 而广告跳过/就绪等待从未运行）。固定 sleep(1) 删除，
+                        # 就绪等待内部自带超时与缓冲。
                         try:
                             at_engine.activate_app(app_config.package_name)
                         except Exception:
                             pass
-                        time.sleep(1)
+                        if hasattr(at_engine, '_wait_app_ready'):
+                            try:
+                                at_engine._wait_app_ready()
+                            except Exception as e:
+                                execution_logs.append(f"[启动] 主界面就绪等待异常（忽略）: {e}")
 
-                        execution_logs.append("========== Airtest 引擎初始化 ==========")
                         execution_logs.append(f"✓ Airtest 连接成功: {device.platform} 设备 {device.name}")
                         execution_logs.append(f"  应用: {app_config.name}")
                         execution_logs.append(f"  设备UDID: {device.udid}")
                         execution_logs.append("")
+                        _flush_logs()
 
                         if steps_data:
                             execution_logs.append("========== 执行测试步骤 ==========")
@@ -2013,20 +2067,28 @@ class TestCaseViewSet(viewsets.ModelViewSet):
                                     break
                                 execution_logs.append(f"--- 步骤 {i}/{len(steps_data)} ---")
                                 execution_logs.append(f"操作: {step_info['action_type']} - {step_info['description']}")
+                                _flush_logs()   # 步骤开始就先落库：卡在某一步时能直接看出是哪一步
 
                                 # element 字段兼容：录制存储可能是 'element' 或 'element_data'
                                 el = step_info.get('element_data') or step_info.get('element')
-                                # 自动捕获步骤的坐标可能在顶层
-                                if el is None or (not el.get('center_x') and not el.get('center_y')):
+                                if el is None:
+                                    el = {}
+                                # 自动捕获步骤的坐标只在 step 顶层（元素本身没有坐标字段）。
+                                # ⚠️ 这里**合并**坐标，不能整个替换成坐标元素：替换会把
+                                # locator_strategy/value/name 一起丢掉，回放日志/断言里就只剩
+                                # "坐标(x,y)"，录到的控件等于白识别（2026-12-14）。
+                                if not el.get('center_x') and not el.get('center_y'):
                                     cx = step_info.get('center_x')
                                     cy = step_info.get('center_y')
                                     if cx is not None and cy is not None:
-                                        el = {'center_x': cx, 'center_y': cy,
-                                              'locator_strategy': 'coordinate',
-                                              'value': f'{cx},{cy}',
-                                              'name': f'坐标({cx},{cy})'}
-                                    elif el is None:
-                                        el = {}
+                                        el = dict(el)
+                                        el.update({'center_x': cx, 'center_y': cy})
+                                        if not el.get('locator_strategy'):
+                                            el['locator_strategy'] = 'coordinate'
+                                        if not el.get('value'):
+                                            el['value'] = f'{cx},{cy}'
+                                        if not el.get('name'):
+                                            el['name'] = f'坐标({cx},{cy})'
 
                                 step_data = {
                                     'step_number': i,
@@ -2046,12 +2108,28 @@ class TestCaseViewSet(viewsets.ModelViewSet):
                                     'description': step_info['description'],
                                     'success': result.get('success', False),
                                     'error': result.get('error', ''),
+                                    'warning': result.get('warning', ''),
                                     'screenshot': result.get('screenshot', None)
                                 }
                                 step_results.append(step_result_entry)
 
                                 if result.get('success'):
                                     execution_logs.append(f"  ✓ 步骤 {i} 执行成功")
+                                    # 页面偏移警告（元素定位失败、回退了录制坐标）：
+                                    # 日志里第一条带 ⚠ 的步骤就是偏移起点
+                                    if result.get('warning'):
+                                        execution_logs.append(f"  {result['warning']}")
+                                        if stop_on_drift:
+                                            execution_logs.append(
+                                                "  ⛔ 已按「偏移即终止」策略停止执行："
+                                                "页面已偏离录制路径，继续只会产生垃圾结果"
+                                                "（执行时传 stop_on_drift=false 可改为继续）")
+                                            execution_result['status'] = 'failed'
+                                            execution_result['error_message'] = (
+                                                '步骤 %d 检测到页面偏移，已终止: %s'
+                                                % (i, result['warning']))
+                                            _flush_logs()
+                                            break
                                 else:
                                     execution_logs.append(f"  ✗ 步骤 {i} 执行失败: {result.get('error', '')}")
                                     if result.get('screenshot'):
@@ -2068,6 +2146,7 @@ class TestCaseViewSet(viewsets.ModelViewSet):
                                     break
 
                                 execution_logs.append("")
+                                _flush_logs()   # 每步结束立刻落库，前端轮询即可看到进度
 
                                 # 检查点②：步骤结束后（同 Appium 分支）
                                 if _abort_requested(execution.id):
@@ -3858,7 +3937,15 @@ class AICaseViewSet(viewsets.ModelViewSet):
         instance = serializer.save(created_by=self.request.user)
 
     def perform_update(self, serializer):
-        instance = serializer.save()
+        # ⭐ 步骤内容变了 → 清掉固化标记（2026-12-15）。
+        # steps_frozen_at 非空时执行器会把 steps 的 center_x/center_y 当固定坐标
+        # 回放；编辑步骤（删/加/改顺序）后旧坐标会错位到别的步骤上。
+        # 清标记让用例回到未固化，下次跑通后按新步骤重新采样坐标。
+        if 'steps' in serializer.validated_data and \
+                serializer.validated_data.get('steps') != (serializer.instance.steps or []):
+            serializer.save(steps_frozen_at=None, steps_frozen_meta=None)
+        else:
+            serializer.save()
 
     @action(detail=False, methods=['post'], url_path='import-from-generated')
     def import_from_generated(self, request):
@@ -5019,33 +5106,40 @@ class AICaseViewSet(viewsets.ModelViewSet):
             'execution_id': execution_record.id
         })
 
-    def _execute_midscene_case(self, ai_case, device, force_ai=False):
+    def _execute_midscene_case(self, ai_case, device, force_ai=False, should_stop=None,
+                               log_sink=None):
         """执行一次用例，返回 (engine, result)。
 
-        是否走纯坐标回放由「用例是否已固化」决定：
-          * ai_case.steps_frozen_at 非空且步骤带坐标 -> 回放模式（不调视觉模型）
-          * 其余情况                                 -> AI 探索模式
+        是否走回放由「用例是否已固化」决定（2026-12-15 起为部分固化/混合模式）：
+          * ai_case.steps_frozen_at 非空 -> 回放模式：有坐标的步走纯坐标回放，
+            无坐标的步（滑动类 aiAct 等）自动走 AI 探索
+          * 其余情况                     -> 全 AI 探索模式
         force_ai=True 用于"回放失败后降级重跑"，强制走 AI 模式。
+        should_stop：人工终止回调（fn->bool）。之前执行线程不读停止信号，
+        用户点「停止执行」后线程继续把剩余步骤跑完（aiAct 单步可达数十分钟），
+        设备的 finally 释放迟迟不执行 → 设备一直卡「占用中」（2026-12-15 事故）。
         """
         is_ios = (device.platform or '').strip().lower() == 'ios'
         steps = ai_case.steps or []
 
+        # 2026-12-15 起支持**部分固化**：只要用例固化过（steps_frozen_at 非空）
+        # 就开回放模式，引擎按步处理 —— 有坐标的步走纯坐标回放（零模型），
+        # 没坐标的步（滑动类 aiAct 等）自动走 AI 探索。
+        # 旧策略是"全有或全无"：只要有一类步骤永远采不到坐标（滑动），
+        # 整条用例就永远固化不了，每次都全量烧 token —— 比半固化更糟。
         want_replay = bool(
             not force_ai
             and getattr(ai_case, 'steps_frozen_at', None)
             and steps
-            and all(
-                (not isinstance(s, dict))
-                or (s.get('action') not in ('aiTap', 'aiAct', 'aiInput'))
-                or (s.get('center_x') is not None and s.get('center_y') is not None)
-                for s in steps
-            )
         )
 
         if is_ios:
             engine, result = self._run_ios_engine(
-                ai_case, device, replay_mode=want_replay)
-            self._log_replay_decision(engine, ai_case, want_replay, force_ai)
+                ai_case, device, replay_mode=want_replay,
+                frozen_meta=getattr(ai_case, 'steps_frozen_meta', None))
+            # 传 engine.replay_mode（而非 want_replay）：start() 里做过固化环境
+            # 兼容性校验，不兼容时引擎已把它降级为 False
+            self._log_replay_decision(engine, ai_case, engine.replay_mode, force_ai)
             # ⚠️ 必须**在** _log_replay_decision 之后刷新快照：
             #    _run_ios_engine 里 `result['engine_logs']` 是那一刻的拷贝，
             #    之后 append 进 engine.logs 的行不会自动进快照 ——
@@ -5062,10 +5156,15 @@ class AICaseViewSet(viewsets.ModelViewSet):
             # 用例级开关：默认自动关弹窗，专门测弹窗的用例可关掉
             auto_dismiss_popup=getattr(ai_case, 'auto_dismiss_popup', None),
             replay_mode=want_replay,
+            should_stop=should_stop,
+            log_sink=log_sink,
+            frozen_meta=getattr(ai_case, 'steps_frozen_meta', None),
         )
         engine.connect()
         result = engine.run(steps)
-        self._log_replay_decision(engine, ai_case, want_replay, force_ai)
+        # 传 engine.replay_mode：run() 开头做过固化环境兼容性校验，不兼容时
+        # 引擎已自动降级为 False（日志里有 [固化] ✗ 不兼容 行）
+        self._log_replay_decision(engine, ai_case, engine.replay_mode, force_ai)
         return engine, result
 
     @staticmethod
@@ -5087,9 +5186,23 @@ class AICaseViewSet(viewsets.ModelViewSet):
         try:
             if want_replay:
                 frozen = getattr(ai_case, 'steps_frozen_at', None)
-                engine.logs.append(
-                    '[固化] 本用例已固化 %s → 本次走**纯坐标回放**（定位类步骤不调用视觉模型）'
-                    % (frozen.strftime('%Y-%m-%d %H:%M:%S') if frozen else '?'))
+                steps = ai_case.steps or []
+                need = ('aiTap', 'aiAct', 'aiInput')
+                missing = [
+                    i + 1 for i, s in enumerate(steps)
+                    if isinstance(s, dict) and s.get('action') in need
+                    and (s.get('center_x') is None or s.get('center_y') is None)
+                ]
+                if missing:
+                    engine.logs.append(
+                        '[固化] 本用例已固化 %s → 本次走**坐标回放 + AI 混合模式**：'
+                        '有坐标的步走纯坐标回放，第 %s 步无坐标（滑动类/采样失败）走 AI'
+                        % (frozen.strftime('%Y-%m-%d %H:%M:%S') if frozen else '?',
+                           '、'.join(str(m) for m in missing)))
+                else:
+                    engine.logs.append(
+                        '[固化] 本用例已固化 %s → 本次走**纯坐标回放**（定位类步骤不调用视觉模型）'
+                        % (frozen.strftime('%Y-%m-%d %H:%M:%S') if frozen else '?'))
                 return
 
             if force_ai:
@@ -5097,38 +5210,57 @@ class AICaseViewSet(viewsets.ModelViewSet):
                     '[固化] 回放失败降级 → 本次强制走 AI 探索模式（跑通后会重新固化）')
                 return
 
-            steps = ai_case.steps or []
-            need = ('aiTap', 'aiAct', 'aiInput')
-            missing = [
-                i + 1 for i, s in enumerate(steps)
-                if isinstance(s, dict) and s.get('action') in need
-                and (s.get('center_x') is None or s.get('center_y') is None)
-            ]
             if not getattr(ai_case, 'steps_frozen_at', None):
                 engine.logs.append(
                     '[固化] 本用例**尚未固化** → 本次走 AI 探索模式，'
-                    '跑通后会自动固化为可复用脚本（下次执行起走纯坐标回放）')
-            elif missing:
-                engine.logs.append(
-                    '[固化] 用例已固化但第 %s 步缺坐标 → 本次退回 AI 探索模式'
-                    % '、'.join(str(m) for m in missing))
+                    '跑通后会自动固化为可复用脚本（下次执行起走坐标回放）')
             else:
                 engine.logs.append(
-                    '[固化] 判定异常：未走回放但条件似乎满足，请检查日志')
+                    '[固化] 用例已固化，但固化环境与当前设备不兼容（详见上方 [固化] ✗ 行）'
+                    ' → 本次走 AI 探索模式，跑通后按当前设备重新固化')
         except Exception as exc:  # noqa: BLE001
             logger.warning('[固化] 写回放判定日志失败（不影响执行）: %s', exc)
 
-    def _freeze_case_steps(self, ai_case, executed_steps, logs):
-        """把本次执行采到的坐标写回用例，并打上固化时间戳。
+    def _freeze_case_steps(self, ai_case, executed_steps, logs, engine=None, device=None):
+        """把本次执行采到的坐标写回用例，并打上固化时间戳（部分固化）。
 
         只固化"确实需要定位"的动作（aiTap/aiAct/aiInput）。launch/back/wait
         这类本来就不需要坐标，如实跳过即可。
 
-        只要有一个需要定位的步骤没采到坐标，就整体不固化 —— 半固化的用例
-        回放时会在那一步点空，反而比不固化更糟（等于把失败固化了下来）。
+        2026-12-15 起改为**部分固化**：没采到坐标的步骤（滑动类 aiAct、
+        采样偶发失败）保持 AI 模式，其余步骤照常固化 —— 旧的"全有或全无"
+        策略会让含滑动步骤的用例永远固化不了，每次执行全量烧 token。
+        回放时引擎按步判断：有坐标走坐标回放，没坐标走 AI（见
+        _execute_midscene_case 的 want_replay 注释）。
         """
         if not executed_steps:
             logs.append('[固化] 本次执行没有步骤结果，跳过固化')
+            return
+
+        # ⭐ 执行期间用例被编辑 → 跳过固化（2026-12-15）
+        # 固化用 ai_case.steps（线程启动时加载的旧对象）回写坐标。若用户在执行
+        # 期间删改了步骤（例如删除重复步骤），这里写回会用「旧步骤 + 坐标」
+        # 覆盖用户的编辑。重新读库对比（action, prompt）签名，不一致就放弃固化。
+        try:
+            fresh = AICase.objects.filter(pk=ai_case.pk).first()
+            if fresh is not None:
+                old_sig = [
+                    (s.get('action'), s.get('prompt'))
+                    for s in (ai_case.steps or []) if isinstance(s, dict)
+                ]
+                new_sig = [
+                    (s.get('action'), s.get('prompt'))
+                    for s in (fresh.steps or []) if isinstance(s, dict)
+                ]
+                if old_sig != new_sig:
+                    logs.append(
+                        '[固化] 用例步骤在执行期间被修改（%d → %d 步），'
+                        '为避免覆盖编辑，本次跳过固化；请重新执行以固化新步骤'
+                        % (len(old_sig), len(new_sig)))
+                    return
+                ai_case = fresh
+        except Exception as exc:  # noqa: BLE001
+            logs.append('[固化] 固化前校验用例步骤失败（不覆盖）：%s' % exc)
             return
 
         need = ('aiTap', 'aiAct', 'aiInput')
@@ -5152,19 +5284,13 @@ class AICaseViewSet(viewsets.ModelViewSet):
                 patched.append((idx, int(cx), int(cy)))
 
         if missing:
-            # ⚠️ 这里必须把**真实原因**说清楚。旧文案只说"没采到坐标"，
-            #    用户会以为"这次运气不好，再跑一次就好了"——
-            #    但如果原因是"引擎没有采坐标的能力"，重跑多少次都不会成功，
-            #    白烧 token 还以为是偶发问题。
             logs.append(
-                '[固化] 第 %s 步没有采到坐标，本次不固化（避免固化出会点空的半成品）\n'
-                '        说明：坐标来自"定位采样"。精确元素定位（元素树）命中的步骤天然有坐标；\n'
-                '        走 AI 视觉定位的步骤需要引擎调用 aiLocate 采样 —— 若该能力不可用\n'
-                '        （或采样失败），这些步骤就永远没有坐标，**重复执行也不会改善**。\n'
-                '        请检查执行日志里是否有"已采样坐标"记录；若无，说明本次运行的引擎\n'
-                '        版本未启用 aiLocate 采样。'
-                % '、'.join(str(m) for m in missing))
-            return
+                '[固化] 第 %s 步未采到坐标（滑动类步骤/采样失败），这些步保持 AI 模式；'
+                '其余 %d 步将固化为坐标回放'
+                % ('、'.join(str(m) for m in missing), len(patched)))
+            if not patched:
+                logs.append('[固化] 没有任何步骤采到坐标，本次不固化')
+                return
 
         if not patched:
             logs.append('[固化] 本次没有任何"需要定位"的步骤，无需固化')
@@ -5184,11 +5310,37 @@ class AICaseViewSet(viewsets.ModelViewSet):
                 steps[idx]['center_y'] = cy
                 patched_n += 1
 
+        # ---- 固化环境（2026-12-16）：平台 + 屏幕分辨率 + 设备 ----
+        # 坐标是绝对坐标（Android 设备像素 / iOS 逻辑点），换平台或分辨率不通用。
+        # 写入 meta 后，回放前会比对当前设备环境，不匹配则不回放（改 AI 探索）。
+        meta = None
+        try:
+            if engine is not None and hasattr(engine, 'frozen_env_meta'):
+                meta = engine.frozen_env_meta()
+        except Exception as exc:  # noqa: BLE001
+            logs.append('[固化] 读取执行环境信息失败（环境按平台兜底）: %s' % exc)
+        if not isinstance(meta, dict) or not meta:
+            meta = {
+                'platform': ((getattr(device, 'platform', '') or '').strip().lower()
+                             if device is not None else ''),
+                'screen': '',
+                'device_id': getattr(device, 'id', None) if device is not None else None,
+                'device_name': (getattr(device, 'name', '') or '') if device is not None else '',
+            }
+        if device is not None and not meta.get('device_id'):
+            meta['device_id'] = getattr(device, 'id', None)
+            meta['device_name'] = getattr(device, 'name', '') or meta.get('device_name') or ''
+        meta['frozen_at'] = timezone.now().strftime('%Y-%m-%d %H:%M:%S')
+
         ai_case.steps = steps
         ai_case.steps_frozen_at = timezone.now()
-        ai_case.save(update_fields=['steps', 'steps_frozen_at', 'updated_at'])
-        logs.append('[固化] 已固化 %d 步坐标，下次执行将走纯坐标回放（不调用视觉模型）'
-                    % patched_n)
+        ai_case.steps_frozen_meta = meta
+        ai_case.save(update_fields=[
+            'steps', 'steps_frozen_at', 'steps_frozen_meta', 'updated_at'])
+        logs.append(
+            '[固化] 已固化 %d 步坐标（环境：%s %s），下次在相同平台/分辨率的设备上'
+            '执行将走纯坐标回放（不调用视觉模型）'
+            % (patched_n, meta.get('platform') or '?', meta.get('screen') or '分辨率未知'))
 
     @staticmethod
     def _dismiss_popups_safely(engine, label=''):
@@ -5209,7 +5361,7 @@ class AICaseViewSet(viewsets.ModelViewSet):
         except Exception as exc:  # noqa: BLE001
             logger.warning('[Midscene%s] 启动后弹窗清理失败（不影响执行）: %s', label, exc)
 
-    def _run_ios_engine(self, ai_case, device, replay_mode=False):
+    def _run_ios_engine(self, ai_case, device, replay_mode=False, frozen_meta=None):
         """iOS 真机执行分支：连远端 WebDriverAgent 跑结构化 steps。
 
         WDA 服务跑在「插着手机的电脑」上，地址取自设备的 wda_host / wda_port
@@ -5236,6 +5388,8 @@ class AICaseViewSet(viewsets.ModelViewSet):
             auto_dismiss_popup=getattr(ai_case, 'auto_dismiss_popup', None),
             # 用例已固化 -> 走纯坐标回放（不调视觉模型）
             replay_mode=replay_mode,
+            # 固化环境（平台/分辨率）校验用，不兼容时引擎会降级成 AI 探索
+            frozen_meta=frozen_meta,
         )
 
         # iOS 的 execute_steps 是「直执行」，不认 {ref: 公共步骤名}。
@@ -5578,7 +5732,24 @@ class AICaseViewSet(viewsets.ModelViewSet):
                 replay_used = False
                 replay_degraded = False
                 replay_fail_reason = ''
-                engine, result = self._execute_midscene_case(ai_case, _device)
+                def _case_should_stop():
+                    return STOP_SIGNALS.get(execution_record.id, False)
+
+                # 实时日志：引擎每产生一行日志立刻追加进执行记录并落库。
+                # 之前这条链路只在结束时一次性写日志 —— 连接卡住/单步跑几分钟
+                # 期间，前端「执行日志」永远空白，用户无法区分卡死和在执行。
+                def _case_log_sink(line):
+                    try:
+                        execution_record.logs = (execution_record.logs or '') + line + '\n'
+                        # ⚠️ AIExecutionRecord 没有 updated_at 字段（只有 start_time/end_time），
+                        #    之前写 ['logs', 'updated_at'] 每次抛 FieldDoesNotExist 被静默吞掉
+                        execution_record.save(update_fields=['logs'])
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                engine, result = self._execute_midscene_case(
+                    ai_case, _device, should_stop=_case_should_stop,
+                    log_sink=_case_log_sink)
                 replay_used = bool(getattr(engine, 'replay_mode', False))
                 # ⚠️ 先把本次执行的日志**抓在手里**再谈降级。
                 #    降级分支会 `engine = engine2` 覆盖掉 engine，届时 `engine.logs`
@@ -5603,7 +5774,8 @@ class AICaseViewSet(viewsets.ModelViewSet):
                         '       回放失败原因：%s' % (replay_fail_reason or '(未提供)')
                     )
                     engine2, result2 = self._execute_midscene_case(
-                        ai_case, _device, force_ai=True)
+                        ai_case, _device, force_ai=True, should_stop=_case_should_stop,
+                        log_sink=_case_log_sink)
                     result2['steps'] = list(result2.get('steps') or [])
                     attempt_logs += [''] + list(result2.get('engine_logs') or engine2.logs)
                     engine = engine2
@@ -5613,7 +5785,9 @@ class AICaseViewSet(viewsets.ModelViewSet):
                 # ---- 跑通且尚未固化 -> 自动固化坐标 ----
                 if result.get('status') == 'passed' and not getattr(engine, 'replay_mode', False):
                     try:
-                        self._freeze_case_steps(ai_case, result.get('steps') or [], engine.logs)
+                        self._freeze_case_steps(
+                            ai_case, result.get('steps') or [], engine.logs,
+                            engine=engine, device=_device)
                     except Exception as fexc:  # noqa: BLE001
                         engine.logs.append('[固化] 自动固化失败（不影响用例结果）: %s' % fexc)
                         logger.warning('[Midscene] 自动固化失败 case#%s: %s', ai_case.id, fexc)
@@ -5799,6 +5973,14 @@ class AIExecutionRecordViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
     filterset_fields = ['project', 'ai_case', 'status']
     ordering = ['-start_time']
+
+    def get_serializer_class(self):
+        # 列表必须走轻量序列化器：全量会把每条记录的日志+逐步截图 base64 带出来，
+        # 一页 20 条实测 160MB，前端/代理直接被压垮（2026-12-15「服务器错误」事故）。
+        # 日志/截图由详情接口按需加载。
+        if self.action == 'list':
+            return AIExecutionRecordListSerializer
+        return AIExecutionRecordSerializer
 
     def get_queryset(self):
         user = self.request.user
@@ -7489,22 +7671,39 @@ def _close_recording_session(key):
     return sess
 
 
-def _get_screenshot_base64(engine):
+def _get_screenshot_base64(engine, max_age=0.0):
     """获取设备截图 base64（失败返回空串，不影响主流程）。
 
     ⚠️ Appium 引擎截图挂在 `engine.driver` 上，Airtest 引擎**没有 driver 属性**，
     截图方法直接挂在 engine 上（`AirtestRecordingEngine.get_screenshot_base64`）。
     旧实现只认 `engine.driver` ⇒ Airtest 分支的截图恒为空串，
     表现为「录制弹窗打开了但画面一片空白」，看起来像按钮没生效。
+
+    Args:
+        max_age: 允许复用多少秒内的截图（仅 Airtest 引擎支持）。
+            录制轮询用它避免"轮询与用户点击同时截图"互相排队。
     """
     if not engine:
         return ''
     try:
         if getattr(engine, 'driver', None):
-            return engine.driver.get_screenshot_base64()
+            target = engine.driver
+            fn = getattr(target, 'get_screenshot_base64', None)
+            if callable(fn):
+                try:
+                    return fn(max_age=max_age)
+                except TypeError:
+                    return fn()
+            return ''
         # Airtest 等其他引擎：方法挂在 engine 自身
         if hasattr(engine, 'get_screenshot_base64'):
-            return engine.get_screenshot_base64()
+            fn = engine.get_screenshot_base64
+            try:
+                # 必须透传 max_age：否则「实时镜像」每轮都要重新 screencap，
+                # 与用户点击录制抢同一把 _io_lock，画面越刷越卡。
+                return fn(max_age=max_age)
+            except TypeError:
+                return fn()
         return ''
     except Exception as e:
         logger.warning('获取设备截图失败: %s', e)
@@ -7512,13 +7711,21 @@ def _get_screenshot_base64(engine):
 
 
 def _airtest_script_for_session(sess, steps):
-    """把当前录制会话的步骤实时编译为可直接 `airtest run` 的脚本文本（仅 airtest 引擎）"""
+    """把当前录制会话的步骤实时编译为可直接 `airtest run` 的脚本文本（仅 airtest 引擎）。
+
+    按「步骤数」缓存：步骤只追加不改写，长度不变 ⇒ 结果必然相同。
+    轮询每 2 秒调一次，没必要反复编译（虽是小开销，但每秒几十次累计可观）。
+    """
     if not sess or sess.get('engine_type') != 'airtest':
         return ''
+    n = len(steps or [])
+    cache = sess.get('script_cache')
+    if cache and cache[0] == n:
+        return cache[1]
     try:
         from django.conf import settings
         from .airtest_engine import build_airtest_script
-        return build_airtest_script(
+        text = build_airtest_script(
             steps,
             app_package=sess['app_config'].package_name,
             serial=sess['device'].udid,
@@ -7528,6 +7735,8 @@ def _airtest_script_for_session(sess, steps):
             wda_url=sess['device'].appium_server_url,
             display_size=sess.get('display'),
         )
+        sess['script_cache'] = (n, text)
+        return text
     except Exception:
         return ''
 
@@ -7737,7 +7946,12 @@ def start_recording(request):
             steps = sess_ref.get('steps', [])
             step_dict['step_number'] = len(steps) + 1
             steps.append(step_dict)
-            # 同时更新实时代码（下次 refreshRecordPage 会带上）
+            # 设备侧还在持续产出步骤 ⇒ 设备是活的，不是"无响应"。
+            # 不清这个计数就会出现：用户连续操作把设备占满 → 轮询几轮拿不到锁 →
+            # 误报「设备已 10 秒无响应」（2026-12-14 实测：自动捕获正常在录，
+            # 每步还要 dump 反查控件，一次 dump 1~3s，很容易占满 10 秒）。
+            sess_ref['busy_count'] = 0
+            sess_ref['last_progress_ts'] = time.time()
 
         try:
             auto_capture_ok = engine.start_auto_capture(_auto_step_callback)
@@ -7764,24 +7978,147 @@ def start_recording(request):
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def recording_page(request):
-    """获取当前录制会话的实时页面控件（重新 dump）"""
+    """获取当前录制会话状态（步骤 + 控件 + 可选截图）。
+
+    ⚠️ 这个接口会被前端**每 2 秒轮询一次**，因此必须"轻"：
+      2026-12-14 真机录制卡死排查结论 —— 之前它每次都返回
+      ① 全量控件列表（数百项）② 整屏截图 base64（1~3MB）③ 全量步骤。
+      而前端轮询**根本不用截图**（只用 steps 长度），等于每 2 秒白做一次
+      最重的设备操作。再叠加"用户点镜像记录"和"getevent 手势反查控件"
+      两路并发抢同一个 Poco 连接，一次 dump 超过 2 秒后请求开始叠加，
+      叠加又拖慢 dump ⇒ 正向反馈，录到几十步就彻底卡死。
+
+    现在：
+      - 截图默认不返回（`need_screenshot=1` 才给，供"刷新镜像"按钮用）；
+      - 设备忙时**立即返回** busy，不排队（排队 = 前端转圈）； 
+      - 步骤只返回新增部分（`since`）。
+    """
     key = _recording_session_key(request)
     sess = RECORDING_SESSIONS.get(key)
     if not sess or not sess.get('engine'):
         return Response({'success': False, 'message': '没有进行中的录制会话，请先开始录制'}, status=400)
+
+    steps = sess.get('steps') or []
     try:
-        time.sleep(0.3)
-        elements = dump_page_elements(sess['engine'])
-        screenshot = _get_screenshot_base64(sess['engine'])
-        return Response({
+        since = int(request.data.get('since') or 0)
+    except (TypeError, ValueError):
+        since = 0
+    need_shot = str(request.data.get('need_screenshot') or '').lower() in ('1', 'true', 'yes')
+    # 有的调用方（刷新镜像）需要控件列表；轮询不需要
+    need_elements = str(request.data.get('need_elements') or '').lower() in ('1', 'true', 'yes')
+
+    engine = sess['engine']
+    elements_cache = []
+
+    #: 连续多少次"设备忙"判定为卡死。
+    #: 轮询 2s 一次 ⇒ 8 次约 16 秒拿不到设备，才算是真的挂了
+    #: （Poco/uiautomator 进程死了、USB 掉了、UiAutomation 被别的工具占用）。
+    #: 原来是 5 次/10 秒，但录制期间「自动捕获每步 dump 反查控件 + 轮询截图」
+    #: 本来就可能连续占满 10 秒，于是设备明明还在录，却弹「设备无响应」
+    #: （2026-12-14）。现在配合下面的"最近有进展就不算卡死"一起用。
+    STUCK_BUSY_THRESHOLD = 8
+
+    #: 多久内有过步骤产出（自动捕获/录制动作）就认为设备是活的
+    PROGRESS_GRACE_SEC = 20
+
+    busy_count = int(sess.get('busy_count') or 0)
+
+    def _adb_alive():
+        """轻量探活（锁外执行，~1s）：adb 通道通 ⇒ 设备没死，只是 dump/截图偶发慢。
+
+        2026-12-14 第二次实例：uiautomator dump 偶发挂满超时（旧值 25s），
+        期间 _io_lock 被占，轮询连续 busy 14 次（28 秒）→ 弹「设备已 28 秒无响应」，
+        但自动捕获全程都在正常产出步骤 —— 设备根本没死。
+        """
+        try:
+            r = engine._adb_raw(['get-state'], timeout=4)
+            return 'device' in (r.stdout or b'').decode('utf-8', 'ignore')
+        except Exception:
+            return False
+
+    def _light_payload(busy):
+        """不含设备访问的轻量响应。"""
+        stuck = busy and busy_count >= STUCK_BUSY_THRESHOLD
+        if stuck:
+            # 有进展 ⇒ 设备没死，只是这一刻被 dump/截图/操作占着，不吓唬用户
+            last_progress = sess.get('last_progress_ts') or 0
+            if last_progress and time.time() - last_progress < PROGRESS_GRACE_SEC:
+                stuck = False
+        if stuck and hasattr(engine, '_adb_raw') and _adb_alive():
+            # 二次确认：adb 通道是通的，就不是真死机，不弹「重启 ADB」那种重提示
+            stuck = False
+        message = ''
+        if stuck:
+            last_ok = sess.get('last_ok_ts')
+            silent_s = (time.time() - last_ok) if last_ok else 0
+            message = ('设备已 %.0f 秒无响应，录制无法继续。'
+                       '请点击「停止录制」后重新开始；若反复出现，'
+                       '请在电脑上重启 ADB（adb kill-server）与 Appium 后重试。'
+                       % silent_s) if silent_s > 0 else (
+                       '设备无响应，录制无法继续。请点击「停止录制」后重新开始。')
+        return {
             'success': True,
-            'count': len(elements),
-            'elements': elements,
-            'screenshot': screenshot,
-            'steps': sess['steps'],
+            'busy': busy,
+            'stuck': stuck,
+            'busy_count': busy_count,
+            'message': message,
+            'count': len(elements_cache),
+            'total': len(steps),
+            'steps': steps[since:] if since > 0 else steps,
             'case_name': sess.get('case_name'),
-            'airtest_script': _airtest_script_for_session(sess, sess['steps']),
-        })
+            # 脚本只与步骤有关，纯 Python，不碰设备
+            'airtest_script': _airtest_script_for_session(sess, steps),
+        }
+
+    started = time.time()
+    try:
+        lock = getattr(engine, '_io_lock', None)
+        if lock is not None and not lock.acquire(blocking=False):
+            # 设备正被占用（上一次 dump / 用户操作未返回）：直接告诉前端"忙"，
+            # 让它下一轮再来。绝不能让这里阻塞 —— 阻塞的请求会堆积，
+            # 堆积后连登录、切页面这些无关接口都排不上队，表现为整页卡死。
+            busy_count += 1
+            sess['busy_count'] = busy_count
+            logger.info('[recording_page] 设备忙第 %d 次，本轮跳过（已录 %d 步）',
+                        busy_count, len(steps))
+            return Response(_light_payload(True))
+        try:
+            time.sleep(0.05)
+            # ⚠️ 截图与控件列表必须解耦：need_shot 只做 screencap。
+            # 原来写成 `if need_elements or need_shot: dump_page_elements(...)`，
+            # 于是「实时镜像」每 2 秒都要顺带做一次全量控件 dump（0.3~1s），
+            # 镜像一开就把设备占满 —— 这正是当初把截图从轮询里摘掉的原因。
+            if need_elements:
+                elements_cache = dump_page_elements(engine)
+            screenshot = (_get_screenshot_base64(engine, max_age=1.0)
+                          if need_shot else '')
+        finally:
+            if lock is not None:
+                lock.release()
+
+        # 设备这一轮是通的：清掉"忙"计数，并记下最后成功时间
+        sess['busy_count'] = 0
+        sess['last_ok_ts'] = time.time()
+        if busy_count:
+            logger.info('[recording_page] 设备恢复响应（此前连续忙 %d 次）', busy_count)
+
+        elapsed = time.time() - started
+        if elapsed > 1.5:
+            # 慢请求是卡死的前兆，留一条可查的日志
+            logger.warning('[recording_page] 单次刷新耗时 %.1fs（已录 %d 步）',
+                           elapsed, len(steps))
+
+        payload = _light_payload(False)
+        if need_elements:
+            payload['count'] = len(elements_cache)
+            payload['elements'] = elements_cache
+        else:
+            # 轮询不返回控件，前端沿用上一次的即可（界面没变就够用）
+            payload['count'] = 0
+            payload['elements'] = None
+        if need_shot:
+            payload['screenshot'] = screenshot
+        return Response(payload)
     except Exception as e:
         err_msg = str(e).lower()
         hint = ''
@@ -7859,7 +8196,28 @@ def record_action(request):
         'element': element_data,
     }
 
-    # 在真机上真实执行
+    # 在真机上真实执行。
+    #
+    # ⚠️ 记录动作必须**排队**（blocking），不能像轮询那样"忙就跳过" ——
+    # 用户点的是真实操作，跳过等于点了没反应。但必须排在轮询之后而不是
+    # 与之并发，否则两路同时 dump/截图会互相拖慢直到卡死（2026-12-14）。
+    _lock = getattr(engine, '_io_lock', None)
+    if _lock is not None:
+        _lock.acquire()
+    try:
+        return _record_action_locked(request, sess, engine, step_data,
+                                     action_type, element_data, input_value,
+                                     wait_time, assert_type, assert_value)
+    finally:
+        if _lock is not None:
+            _lock.release()
+
+
+def _record_action_locked(request, sess, engine, step_data, action_type,
+                          element_data, input_value, wait_time, assert_type,
+                          assert_value):
+    """`record_action` 的实体（调用方已持有引擎 IO 锁）。"""
+    _t0 = time.time()
     try:
         result = engine.execute_step(step_data)
     except Exception as e:
@@ -7883,10 +8241,15 @@ def record_action(request):
         'element': element_data,
     }
     sess['steps'].append(recorded)
+    # 用户的操作已在真机上执行成功 ⇒ 设备活着。同自动捕获回调，
+    # 这里也清零忙计数，否则"连续操作期间轮询几次拿不到锁"会被误判成设备无响应。
+    sess['busy_count'] = 0
+    sess['last_progress_ts'] = time.time()
 
-    # 刷新页面，便于记录下一步
+    # 刷新页面，便于记录下一步。
+    # 执行动作后界面已变，`execute_step` 内部会作废 dump/截图缓存，
+    # 这里拿到的就是真实现状（不再额外 sleep 0.3，白等只让录制更卡）。
     try:
-        time.sleep(0.3)
         elements = dump_page_elements(engine)
     except Exception:
         elements = []
@@ -7896,6 +8259,12 @@ def record_action(request):
     except Exception:
         screenshot = ''
 
+    # 每步耗时留痕：卡死通常是"某一步开始越来越慢"，
+    # 有了这条日志就能直接看出是从第几步开始劣化的，而不是靠猜。
+    logger.info('[record_action] 第 %d 步完成，耗时 %.1fs（engine=%s, action=%s）',
+                len(sess['steps']), time.time() - _t0,
+                sess.get('engine_type'), action_type)
+
     return Response({
         'success': True,
         'message': f"已记录步骤 {recorded['step_number']}: {recorded['description']}",
@@ -7903,7 +8272,8 @@ def record_action(request):
         'elements': elements,
         'count': len(elements),
         'screenshot': screenshot,
-        'steps': sess['steps'],
+        'total': len(sess['steps']),
+        'steps': sess['steps'][-1:],   # 只需新增那一步，避免每步回传整份历史
         'airtest_script': _airtest_script_for_session(sess, sess['steps']),
     })
 
@@ -7916,6 +8286,22 @@ def stop_recording(request):
     sess = _close_recording_session(key)
     # 会话已关闭也视为成功（可能已被 generate 自动关闭）
     return Response({'success': True, 'message': '录制已停止'})
+
+
+_COORD_VALUE_RE = re.compile(r'^\s*\d+\s*,\s*\d+\s*$')
+
+
+def _is_coordinate_element(ed):
+    """坐标步骤的 element（无控件信息，value 是 '170,343' 这类坐标串）。
+
+    这类步骤不该建 Element：strategy 会被默认成 'xpath'，回放时拿坐标串
+    去 dump 定位必然失败，白等并误报"页面可能已偏移"（2026-12-14 用例 #60）。
+    """
+    if not ed:
+        return False
+    val = str(ed.get('value') or ed.get('locator_value') or '')
+    strategy = str(ed.get('locator_strategy') or ed.get('strategy') or '').strip().lower()
+    return strategy == 'coordinate' or bool(_COORD_VALUE_RE.match(val))
 
 
 def _build_test_case_from_steps(user, project, case_name, steps, app_package=""):
@@ -7946,8 +8332,8 @@ def _build_test_case_from_steps(user, project, case_name, steps, app_package="")
         ed = st.get('element')
         element_obj = None
         # 兼容两种归一化格式：record_action 存 locator_value/value，
-        # airtest_importer 可能直接存 value
-        if ed and (ed.get('value') or ed.get('locator_value')):
+        # airtest_importer 可能直接存 value；坐标步骤不建 Element（见 _is_coordinate_element）
+        if ed and (ed.get('value') or ed.get('locator_value')) and not _is_coordinate_element(ed):
             strategy_name = ed.get('locator_strategy', ed.get('strategy', 'xpath'))
             locator_val = ed.get('value') or ed.get('locator_value')
             locator_strategy, _ = LocatorStrategy.objects.get_or_create(name=strategy_name)
@@ -8015,7 +8401,7 @@ def generate_recording_case(request):
             for idx, st in enumerate(steps, 1):
                 ed = st.get('element')
                 element_obj = None
-                if ed and (ed.get('value') or ed.get('locator_value')):
+                if ed and (ed.get('value') or ed.get('locator_value')) and not _is_coordinate_element(ed):
                     strategy_name = ed.get('locator_strategy', ed.get('strategy', 'xpath'))
                     locator_val = ed.get('value') or ed.get('locator_value')
                     ls, _ = LocatorStrategy.objects.get_or_create(name=strategy_name)

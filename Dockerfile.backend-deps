@@ -70,3 +70,24 @@ RUN (sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debi
     && playwright install chromium \
     && playwright install-deps chromium \
     || echo "playwright browser install partial"
+
+# ─── Midscene（AI 智能模式 / Playground）Node 服务预装 ─────────────────────────
+# 2026-12-15: /root/.midscene 不在 volume 里，容器每次 Recreate 后首次执行都要
+#   现场下载 Node runtime（nodejs.org）+ npm install @midscene/android，
+#   且 npmjs.org 直连在本网络会卡死在 manifest fetch（实测挂 4 分钟零进展）。
+#   两层修复：
+#   1) /root/.npmrc 把 npm 源指到 npmmirror（midscene 的 make_node_env 继承
+#      os.environ，HOME=/root 不变，/root/.npmrc 对其 npm install 同样生效）；
+#   2) 构建期直接调用 midscene 自身的 bootstrap 路径预装，运行期靠
+#      .npm_install_done / 版本文件 / package.json hash 命中缓存跳过安装。
+#   注意：本层在 pip 层之后，requirements.lock.txt（即 midscene pip 包版本）变更
+#   会连带失效并重跑预装，不会出现“镜像里装的是旧版 Node 服务”的错配。
+RUN printf 'registry=https://registry.npmmirror.com\nfetch-retries=3\nfetch-retry-maxtimeout=60000\n' > /root/.npmrc
+RUN python - <<'PYEOF'
+from midscene._internal import node_bootstrap, runtime
+from midscene.agent_android import ANDROID_SERVICE_SPEC
+
+node_bin = node_bootstrap.ensure_node_runtime()
+runtime.ensure_node_service(ANDROID_SERVICE_SPEC, node_bin)
+print("[midscene] pre-warm done: node=%s spec=%s" % (node_bin, ANDROID_SERVICE_SPEC.cache_dir))
+PYEOF
